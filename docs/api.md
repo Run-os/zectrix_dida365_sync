@@ -18,6 +18,9 @@
 | AUTO_COMPLETE_MISSING | 否 | false                        | DIDA 侧找不到对应任务时是否自动标完成 |
 | MAX_AUTO_COMPLETE | 否 | 3                                | 单轮自动完成上限         |
 | MAP_REPEAT_TO_ZECTRIX | 否 | false                       | 是否把 repeatFlag 映射成 Zectrix 重复字段 |
+| SYNC_ENGINE     | 否   | v1                                | 同步引擎：v1=时间戳竞争，v2=基线三路合并 |
+| DRY_RUN         | 否   | false                             | 仅 v2：只打印动作，不写远端、不落盘 |
+| CONFLICT_PREFER | 否   | dida                              | 仅 v2：两端同改同一字段时的裁决方向 |
 | SYNC_INTERVAL   | 否   | 300                               | 同步间隔时间（秒）       |
 | SYNC_DIRECTION  | 否   | bidirectional                     | 同步方向（暂未实际使用） |
 
@@ -485,7 +488,44 @@ Zectrix 任务通过 description 中的 DIDA ID 标记与 DIDA365 任务建立�
 - 字段：seen_dida_ids（历史见过的 DIDA 任务 ID）。
 - 作用：区分"任务被删除"与"任务超出 filter 的 200 条上限"，避免误标完成。
 
-## 6. 错误处理与重试
+## 6. v2 引擎：基线三路合并
+
+`SYNC_ENGINE=v2` 时启用，默认仍是 v1。
+
+### 6.1 为什么改
+
+v1 靠「谁的时间戳更新」判断方向，两个问题：依赖两端时钟与秒级精度；两端同时改时后写的一方直接覆盖另一方。v2 改成比对基线：
+
+```
+baseline = 上次同步成功时两端一致的内容快照
+dida_changed   = 当前 DIDA  快照 != baseline
+zectrix_changed = 当前 Zectrix 快照 != baseline
+```
+
+### 6.2 决策表
+
+| DIDA 变了 | Zectrix 变了 | 动作 |
+|---|---|---|
+| 否 | 否 | 跳过，刷新基线 |
+| 是 | 否 | 字段写入 Zectrix |
+| 否 | 是 | 字段写入 DIDA |
+| 是 | 是 | 逐字段：只有一端改的用该端；两端都改且不一致 → 记冲突，按 `CONFLICT_PREFER` 裁决 |
+
+完成态单独处理（单值语义）：用同一套「谁偏离基线」判断方向，因此 **Zectrix 取消完成可以被识别**；但 DIDA 没有 uncomplete 接口，该方向只能告警并在本地收敛，不会每轮重试。
+
+### 6.3 首次运行与 dry-run
+
+- 状态文件里没有 `links` 时，v2 会**以 DIDA365 为准对齐一次**并写入基线，日志会打印「首次建立基线」。之后才进入双向合并，避免升级瞬间把两边各改一遍。
+- `DRY_RUN=true` 只打印 `[DRY-RUN] 跳过写入：…`，不调用任何写接口，也不更新状态文件。
+- 任一条任务的写操作失败 → 该任务不更新基线，本轮不计成功，下轮重试；整体失败会导致进程退出码为 1。
+
+### 6.4 与 v1 的行为差异
+
+- 不再使用 `last_sync_completion_time` 作为反向同步屏障（基线本身就能识别"上轮写回"）。
+- 重复任务：Zectrix 已完成且 DIDA 有 `repeatFlag` 时仍删除 Zectrix 旧周期（与 v1 一致）；开启 `MAP_REPEAT_TO_ZECTRIX` 后改由设备端自己滚周期，此时不删。
+- 新建任务后立即写入 `links`，同一轮内不会重复创建。
+
+## 7. 错误处理与重试
 
 读接口与写接口使用不同的装饰器组合：
 
@@ -506,26 +546,40 @@ Zectrix 任务通过 description 中的 DIDA ID 标记与 DIDA365 任务建立�
 - 拉取未完成/已完成任务失败、拉取 Zectrix 列表失败 → 中止本轮，不写状态文件。
 - 任一写操作失败 → 本轮视为不完整，不推进屏障，退出码 1。
 
-## 7. 同步状态文件
+## 8. 同步状态文件
 
 程序会在项目 data 目录下维护 data/sync_state.json，核心字段如下：
 
 ```json
 {
-  "version": 2,
+  "version": 3,
   "last_sync_completion_time": 1712999999,
   "seen_dida_ids": {
     "66f0c1a2b3d4e5f60718293a": "67ea77d1eba6f600000003ee"
+  },
+  "links": {
+    "66f0c1a2b3d4e5f60718293a": {
+      "zectrix_id": 221864,
+      "baseline": {
+        "title": "买牛奶",
+        "content": "",
+        "due": ["2026-03-20", "09:00"],
+        "priority": 1,
+        "completed": false
+      }
+    }
   }
 }
 ```
 
+`links` 只在 v2 引擎下有内容，v1 运行时原样保留。
+
 用途：
 
-- 记录最近一次完整同步结束的 UTC Unix 时间戳。
-- 在 Zectrix -> DIDA365 反向更新前，若 zectrix.updateDate <= last_sync_completion_time，则跳过更新，减少“上一轮同步写回触发下一轮反向覆盖”的风险。
+- 记录最近一次完整同步结束的 UTC Unix 时间戳（v1 作为反向同步屏障；v2 改用 links 基线）。
+- 在 Zectrix -> DIDA365 反向更新前，若 zectrix.updateDate <= last_sync_completion_time，则跳过更新，减少“上一轮同步写回触发下一轮反向覆盖”的风险（仅 v1）。
 
-## 8. 调试提示
+## 9. 调试提示
 
 - 如果配置加载失败，优先检查 DIDA_TOKEN、API_KEY、DEVICE_ID 是否存在。
 - 如果 Zectrix 任务没有和 DIDA 任务对应，先确认 description 中是否带有 [DIDA365:任务ID]。

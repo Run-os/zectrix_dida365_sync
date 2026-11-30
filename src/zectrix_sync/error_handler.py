@@ -2,12 +2,9 @@ import logging
 import time
 from functools import wraps
 
+from .errors import AuthError
+
 logger = logging.getLogger(__name__)
-
-
-class AuthError(Exception):
-    """认证/授权失败：不应重试，需要中止本轮同步"""
-    pass
 
 
 def retry_on_error(max_retries=3, retry_interval=1, backoff_factor=2,

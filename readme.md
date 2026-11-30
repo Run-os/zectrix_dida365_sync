@@ -56,6 +56,9 @@ pip install -r requirements.txt
 | AUTO_COMPLETE_MISSING | 否 | false                        | DIDA 侧找不到对应任务时是否自动把 Zectrix 任务标完成 |
 | MAX_AUTO_COMPLETE | 否 | 3                                | 单轮自动完成的上限，防止误标雪崩 |
 | MAP_REPEAT_TO_ZECTRIX | 否 | false                        | 是否把 DIDA 的重复规则映射成 Zectrix 的 repeatType |
+| SYNC_ENGINE     | 否   | v1                                | 同步引擎：v1=时间戳竞争，v2=基线三路合并 |
+| DRY_RUN         | 否   | false                             | 仅 v2：只打印动作，不写远端、不落盘 |
+| CONFLICT_PREFER | 否   | dida                              | 仅 v2：两端同时改了同一字段时以哪端为准 |
 
 示例：
 
@@ -150,6 +153,25 @@ Zectrix 没有可直接保存外部 ID 的字段，所以项目使用 descriptio
 
 - 控制台输出。
 - logs/sync_YYYYMMDD.log。
+
+## 同步引擎
+
+| 引擎 | 判定方式 | 说明 |
+|---|---|---|
+| `v1`（默认） | 字段指纹 + 双方时间戳 | 现有线上行为，最后写入者胜 |
+| `v2` | 基线三路合并 | 状态文件记录每个任务上次一致时的快照，比对「本端现状 vs 基线」判断谁改了什么；两端都改同一字段时按 `CONFLICT_PREFER` 裁决并记冲突日志 |
+
+v2 建议这样上手：
+
+```bash
+# 先空跑，只看它会做什么，不写任何数据
+SYNC_ENGINE=v2 DRY_RUN=true python main.py
+
+# 确认无误后再真正启用
+SYNC_ENGINE=v2 python main.py
+```
+
+v2 首次运行（状态文件里还没有 `links`）会以 DIDA365 为准对齐一次并建立基线，之后才进入双向合并。切回 v1 不会丢基线记录。
 
 ## 已知限制
 

@@ -1,0 +1,464 @@
+"""v2 同步引擎：基线三路合并
+
+与 v1 的差别：
+- 不再靠「时间戳谁更新」猜方向，而是比对「本端现状 vs 基线快照」判断谁改了什么；
+- 两端都改的字段按偏好裁决并记冲突，不再互相覆盖；
+- 关联关系写进状态文件（links），description 里的 [DIDA365:xxx] 仅作冗余；
+- 支持 dry-run：只打印将要执行的动作，不写任何远端数据。
+
+由 SYNC_ENGINE=v2 启用，默认仍是 v1。
+"""
+
+import logging
+
+from .errors import AuthError, SyncAborted
+from .logfmt import format_task_log
+from .mapper import Mapper
+from .merge import (
+    apply_changes,
+    dida_snapshot,
+    merge_completed,
+    merge_snapshots,
+    zectrix_snapshot,
+)
+from .stats import SyncStats
+
+logger = logging.getLogger(__name__)
+
+
+def build_description(content, dida_id):
+    clean = Mapper.remove_dida_id(content or "").strip()
+    if not dida_id:
+        return clean
+    marker = f"[DIDA365:{dida_id}]"
+    return f"{clean} {marker}" if clean else marker
+
+
+class SyncV2:
+    def __init__(self, dida_api, zectrix_api, config, state):
+        self.dida_api = dida_api
+        self.zectrix_api = zectrix_api
+        self.config = config
+        self.state = state
+        self.stats = SyncStats()
+        self.dry_run = bool(getattr(config, "dry_run", False))
+        self.prefer = str(getattr(config, "conflict_prefer", "dida") or "dida")
+        self._orphan_completed = 0
+
+    # ------------------------------------------------------------------
+    # 日志
+    # ------------------------------------------------------------------
+    def _info(self, title, message):
+        logger.info(format_task_log(title, message))
+
+    def _warn(self, title, message):
+        logger.warning(format_task_log(title, message))
+
+    # ------------------------------------------------------------------
+    # 写入包装（统一处理 dry-run 与失败计数）
+    # ------------------------------------------------------------------
+    def _write(self, action, func):
+        if self.dry_run:
+            logger.info(f"[DRY-RUN] 跳过写入：{action}")
+            return True
+        try:
+            return func() is not None
+        except AuthError:
+            raise
+        except Exception as e:
+            logger.error(f"写入失败（{action}）：{str(e)}")
+            return False
+
+    # ------------------------------------------------------------------
+    # 拉取
+    # ------------------------------------------------------------------
+    def _fetch_dida(self, status):
+        project_ids = getattr(self.config, "dida_project_ids", []) or []
+        if not project_ids:
+            return self.dida_api.get_tasks(status=status)
+
+        merged = {}
+        for project_id in project_ids:
+            part = self.dida_api.get_tasks(
+                status=status, project_ids=[project_id])
+            if part is None:
+                return None
+            for task in part:
+                dida_id = task.get("id")
+                if dida_id:
+                    merged[dida_id] = task
+        return list(merged.values())
+
+    @staticmethod
+    def _is_syncable(task):
+        kind = str(task.get("kind", "TEXT")).strip().upper()
+        return kind in ("TEXT", "CHECKLIST")
+
+    @staticmethod
+    def _is_recurring(task):
+        repeat_flag = task.get("repeatFlag")
+        return bool(str(repeat_flag).strip()) if repeat_flag is not None else False
+
+    # ------------------------------------------------------------------
+    # 主流程
+    # ------------------------------------------------------------------
+    def run(self):
+        try:
+            open_tasks = self._fetch_dida(0)
+            if open_tasks is None:
+                raise SyncAborted("获取DIDA365未完成任务失败")
+            done_tasks = self._fetch_dida(2)
+            if done_tasks is None:
+                raise SyncAborted("获取DIDA365已完成任务失败（不降级为空列表）")
+        except AuthError as e:
+            raise SyncAborted(f"DIDA365 认证失败: {e}") from e
+
+        dida_tasks = list(open_tasks) + list(done_tasks)
+        self.state.remember_dida_tasks(dida_tasks)
+        dida_map = {}
+        for task in dida_tasks:
+            dida_id = task.get("id")
+            if dida_id:
+                dida_map[dida_id] = task
+
+        try:
+            todos = self.zectrix_api.get_todos()
+        except AuthError as e:
+            raise SyncAborted(f"Zectrix 认证失败: {e}") from e
+        if todos is None:
+            raise SyncAborted("获取Zectrix待办列表失败")
+
+        zectrix_by_marker = {}
+        unmarked_todos = []
+        for todo in todos:
+            dida_id = Mapper.extract_dida_id(todo.get("description") or "")
+            if dida_id:
+                zectrix_by_marker[dida_id] = todo
+            else:
+                unmarked_todos.append(todo)
+
+        logger.info("-" * 64)
+        logger.info("💡DIDA365 To Zectrix 同步检查中...")
+        for dida_id, task in dida_map.items():
+            if not self._is_syncable(task):
+                self._info(task.get("title"),
+                           f"kind={task.get('kind')}，跳过非同步类型")
+                continue
+
+            todo = zectrix_by_marker.get(dida_id)
+            if todo:
+                self._sync_pair(dida_id, task, todo)
+            elif not self.config.sync_completed and task.get("status") == 2:
+                self.stats.skipped += 1
+            else:
+                self._create_zectrix_todo(task)
+
+        logger.info("-" * 64)
+        logger.info("💡Zectrix To DIDA365 同步检查中...")
+        for dida_id, todo in zectrix_by_marker.items():
+            if dida_id in dida_map:
+                continue
+            if todo.get("completed"):
+                # 完成态的孤儿没有可联动的东西，静默跳过
+                continue
+            self._handle_missing_dida(todo, dida_id)
+
+        for todo in unmarked_todos:
+            if not self.config.sync_completed and todo.get("completed"):
+                continue
+            self._create_dida_task(todo)
+
+        return self.stats
+
+    # ------------------------------------------------------------------
+    # 一对一合并
+    # ------------------------------------------------------------------
+    def _sync_pair(self, dida_id, task, todo):
+        title = task.get("title")
+        dida = dida_snapshot(task)
+        zectrix = zectrix_snapshot(todo)
+        link = self.state.get_link(dida_id)
+
+        if not link:
+            # 首次见到这一对（升级或历史遗留的 marker）：以 DIDA 为准建立基线，
+            # 不做双向回推，避免升级瞬间把两边都改一遍。
+            if dida != zectrix:
+                self._info(title, "首次建立基线，以 DIDA365 为准对齐 Zectrix")
+                if not self._apply_to_zectrix(todo, dida, dida_id):
+                    self.stats.failed += 1
+                    return
+                self.stats.updated_zectrix += 1
+            self.state.set_link(dida_id, todo.get("id"), dida)
+            self.stats.skipped += 1
+            return
+
+        if dida == zectrix:
+            # 两端已一致：刷新基线即可
+            self.state.set_link(dida_id, todo.get("id"), dida)
+            self.stats.skipped += 1
+            return
+
+        # 重复任务：Zectrix 侧已完成时删除旧周期，等 DIDA 滚到下一周期后再重建
+        # （与 v1 策略一致；开启重复规则映射后由设备端自己滚周期，不能再删）
+        if (zectrix["completed"] and self._is_recurring(task)
+                and not getattr(self.config, "map_repeat_to_zectrix", False)):
+            self._info(title, "重复任务且Zectrix已完成，删除Zectrix旧周期任务")
+            if self._write(
+                    f"删除 Zectrix 待办 {todo.get('id')}",
+                    lambda: self.zectrix_api.delete_todo(todo.get("id"))):
+                self.state.drop_link(dida_id)
+                self.stats.deleted_zectrix += 1
+            else:
+                self.stats.failed += 1
+            return
+
+        baseline = link.get("baseline") or {}
+        to_zectrix, to_dida, conflicts = merge_snapshots(
+            baseline, dida, zectrix, self.prefer)
+        target_completed = merge_completed(
+            baseline, dida, zectrix, self.prefer)
+
+        if conflicts:
+            self.stats.conflicts += len(conflicts)
+            self._warn(
+                title,
+                f"两端同时修改了 {'/'.join(conflicts)}，按 {self.prefer} 裁决")
+            logger.info(
+                f"    冲突详情：基线={baseline} DIDA={dida} Zectrix={zectrix}")
+
+        ok = True
+
+        if to_zectrix:
+            self._info(title, f"DIDA365 ➡️ Zectrix（{','.join(to_zectrix)}）")
+            if self._apply_to_zectrix(todo, apply_changes(zectrix, to_zectrix),
+                                      dida_id):
+                self.stats.updated_zectrix += 1
+            else:
+                ok = False
+
+        if to_dida:
+            self._info(title, f"Zectrix ➡️ DIDA365（{','.join(to_dida)}）")
+            if self._apply_to_dida(task, apply_changes(dida, to_dida)):
+                self.stats.updated_dida += 1
+            else:
+                ok = False
+
+        final_completed = target_completed
+        if target_completed != zectrix["completed"]:
+            self._info(
+                title,
+                f"完成态：Zectrix {zectrix['completed']} → {target_completed}")
+            if self._set_zectrix_completed(todo, target_completed):
+                self.stats.completed_linked += 1
+            else:
+                ok = False
+
+        if target_completed != dida["completed"]:
+            if target_completed:
+                self._info(title, "完成态：标记 DIDA365 完成")
+                if self._complete_dida(task):
+                    self.stats.completed_linked += 1
+                else:
+                    ok = False
+            else:
+                # DIDA 没有「取消完成」接口，只能保持现状并告警
+                self._warn(title, "DIDA365 不支持取消完成，需在滴答中手动取消")
+                final_completed = dida["completed"]
+
+        if not ok:
+            self.stats.failed += 1
+            return
+
+        final = apply_changes(dida, to_dida)
+        final = apply_changes(final, to_zectrix)
+        final["completed"] = final_completed
+        self.state.set_link(dida_id, todo.get("id"), final)
+
+    # ------------------------------------------------------------------
+    # 写入实现
+    # ------------------------------------------------------------------
+    def _apply_to_zectrix(self, todo, target, dida_id):
+        payload = {
+            "title": target.get("title", ""),
+            "description": build_description(target.get("content"), dida_id),
+            "priority": target.get("priority", 0),
+        }
+        due = target.get("due")
+        if due:
+            payload["dueDate"], payload["dueTime"] = due[0], due[1]
+        else:
+            payload["dueDate"] = None
+            payload["dueTime"] = None
+
+        return self._write(
+            f"更新 Zectrix 待办 {todo.get('id')}",
+            lambda: self.zectrix_api.update_todo(todo.get("id"), payload))
+
+    def _apply_to_dida(self, task, target):
+        payload = {
+            "id": task.get("id"),
+            "projectId": task.get("projectId") or self.config.DIDA_PROJECT_ID,
+            "title": target.get("title", ""),
+            "content": target.get("content", ""),
+            "priority": Mapper.reverse_map_priority(target.get("priority", 0)),
+        }
+        due = target.get("due")
+        if due:
+            payload.update(Mapper.due_to_dida_fields(due[0], due[1]))
+        else:
+            payload.update(
+                {"dueDate": None, "startDate": None, "isAllDay": False})
+
+        return self._write(
+            f"更新 DIDA 任务 {task.get('id')}",
+            lambda: self.dida_api.update_task(task.get("id"), payload))
+
+    def _set_zectrix_completed(self, todo, target):
+        if bool(todo.get("completed")) == target:
+            return True
+        return self._write(
+            f"切换 Zectrix 完成态 {todo.get('id')}",
+            lambda: self.zectrix_api.complete_todo(todo.get("id")))
+
+    def _complete_dida(self, task):
+        project_id = task.get("projectId") or self.config.DIDA_PROJECT_ID
+        return self._write(
+            f"完成 DIDA 任务 {task.get('id')}",
+            lambda: self.dida_api.complete_task(project_id, task.get("id")))
+
+    # ------------------------------------------------------------------
+    # 新建
+    # ------------------------------------------------------------------
+    def _create_zectrix_todo(self, task):
+        snapshot = dida_snapshot(task)
+        title = task.get("title")
+        dida_id = task.get("id")
+
+        payload = {
+            "title": snapshot["title"],
+            "description": build_description(snapshot["content"], dida_id),
+            "priority": snapshot["priority"],
+        }
+        due = snapshot["due"]
+        if due:
+            payload["dueDate"], payload["dueTime"] = due[0], due[1]
+
+        self._info(title, "✏️ Zectrix 新建")
+        if self.dry_run:
+            logger.info("[DRY-RUN] 跳过写入：新建 Zectrix 待办")
+            return
+
+        created = self.zectrix_api.create_todo(payload)
+        if created is None:
+            self.stats.failed += 1
+            self._warn(title, "❌ Zectrix 新建失败")
+            return
+        self.stats.created_zectrix += 1
+
+        created_id = self._extract_id(created)
+        if created_id and snapshot["completed"]:
+            # Zectrix 创建接口不接受 status，完成后要补一次 toggle
+            if self._set_zectrix_completed({"id": created_id,
+                                            "completed": False}, True):
+                self.stats.completed_linked += 1
+            else:
+                self.stats.failed += 1
+
+        if created_id:
+            self.state.set_link(dida_id, created_id, snapshot)
+
+    def _create_dida_task(self, todo):
+        snapshot = zectrix_snapshot(todo)
+        title = todo.get("title")
+
+        payload = {
+            "title": snapshot["title"],
+            "content": snapshot["content"],
+            "priority": Mapper.reverse_map_priority(snapshot["priority"]),
+            "projectId": self.config.DIDA_PROJECT_ID,
+        }
+        due = snapshot["due"]
+        if due:
+            payload.update(Mapper.due_to_dida_fields(due[0], due[1]))
+
+        repeat_flag = Mapper.zectrix_repeat_to_dida(todo)
+        if repeat_flag:
+            payload["repeatFlag"] = repeat_flag
+
+        self._info(title, "✏️ DIDA365 新建")
+        if self.dry_run:
+            logger.info("[DRY-RUN] 跳过写入：新建 DIDA 任务")
+            return
+
+        created = self.dida_api.create_task(payload)
+        if created is None:
+            self.stats.failed += 1
+            self._warn(title, "❌ DIDA365 新建失败")
+            return
+        self.stats.created_dida += 1
+
+        created_id = self._extract_id(created)
+        if not created_id:
+            self._warn(title, "新建成功但未返回任务 ID，无法回写关联标记")
+            return
+
+        # 回写关联标记
+        description = build_description(snapshot["content"], created_id)
+        if not self._write(
+                f"回写 Zectrix 关联标记 {todo.get('id')}",
+                lambda: self.zectrix_api.update_todo(
+                    todo.get("id"), {"description": description})):
+            self.stats.failed += 1
+            self._warn(title, "DIDA ID 回写 Zectrix 失败")
+            return
+        self.stats.updated_zectrix += 1
+
+        # 新建的 DIDA 任务状态为未完成；若 Zectrix 侧已完成则补一次完成
+        if snapshot["completed"]:
+            if self._complete_dida({"id": created_id,
+                                    "projectId": payload["projectId"]}):
+                self.stats.completed_linked += 1
+
+        self.state.set_link(created_id, todo.get("id"), snapshot)
+
+    # ------------------------------------------------------------------
+    # 孤儿任务
+    # ------------------------------------------------------------------
+    def _handle_missing_dida(self, todo, dida_id):
+        title = todo.get("title")
+        self.stats.orphan += 1
+
+        if self.state.has_seen(dida_id):
+            self._info(
+                title, "DIDA 任务本轮未返回（可能超出 200 条上限或已归档），保持原状")
+            return
+
+        if not getattr(self.config, "auto_complete_missing", False):
+            self._warn(
+                title,
+                f"DIDA 任务 {dida_id} 未找到，已跳过（AUTO_COMPLETE_MISSING=false）")
+            return
+
+        max_auto = getattr(self.config, "max_auto_complete", 3)
+        if self._orphan_completed >= max_auto:
+            self._warn(title, f"未找到任务数超过单轮上限 {max_auto}，跳过")
+            return
+
+        if self._set_zectrix_completed(todo, True):
+            todo["completed"] = True
+            self._orphan_completed += 1
+            self.stats.completed_linked += 1
+            self._info(title, "DIDA 任务不存在，已标记 Zectrix 完成")
+        else:
+            self.stats.failed += 1
+
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _extract_id(result):
+        if isinstance(result, dict):
+            if result.get("id"):
+                return result.get("id")
+            data = result.get("data")
+            if isinstance(data, dict) and data.get("id"):
+                return data.get("id")
+        return None

@@ -139,6 +139,34 @@ class Mapper:
     # Zectrix -> DIDA365
     # ------------------------------------------------------------------
     @staticmethod
+    def due_to_dida_fields(due_date, due_time):
+        """(dueDate, dueTime) -> DIDA 的时间字段
+
+        只有日期时视为全天任务，写成「北京时间 0 点」对应的 UTC 时刻；
+        有具体时间则写成对应时刻。日期为空时返回空 dict，由调用方决定是否清空。
+        """
+        local_tz = Mapper._get_tz(_LOCAL_TZ_NAME)
+
+        if due_date and due_time:
+            dt = datetime.strptime(
+                f"{due_date} {due_time}", "%Y-%m-%d %H:%M")
+            value = Mapper._to_utc_iso(local_tz.localize(dt))
+            is_all_day = False
+        elif due_date:
+            dt = datetime.strptime(str(due_date), "%Y-%m-%d")
+            value = Mapper._to_utc_iso(local_tz.localize(dt))
+            is_all_day = True
+        else:
+            return {}
+
+        return {
+            "dueDate": value,
+            "startDate": value,
+            "isAllDay": is_all_day,
+            "timeZone": _LOCAL_TZ_NAME,
+        }
+
+    @staticmethod
     def zectrix_to_dida(zectrix_todo):
         """将Zectrix待办转换为DIDA365任务
 
@@ -151,25 +179,8 @@ class Mapper:
         content = Mapper.remove_dida_id(description)
         title = zectrix_todo.get("title", "")
 
-        local_tz = Mapper._get_tz(_LOCAL_TZ_NAME)
-
-        due_date = None
-        start_date = None
-        is_all_day = None
-
-        zectrix_due_date = zectrix_todo.get("dueDate")
-        zectrix_due_time = zectrix_todo.get("dueTime")
-        if zectrix_due_date and zectrix_due_time:
-            dt = datetime.strptime(
-                f"{zectrix_due_date} {zectrix_due_time}", "%Y-%m-%d %H:%M")
-            due_date = Mapper._to_utc_iso(local_tz.localize(dt))
-            start_date = due_date
-            is_all_day = False
-        elif zectrix_due_date:
-            dt = datetime.strptime(zectrix_due_date, "%Y-%m-%d")
-            due_date = Mapper._to_utc_iso(local_tz.localize(dt))
-            start_date = due_date
-            is_all_day = True
+        due_fields = Mapper.due_to_dida_fields(
+            zectrix_todo.get("dueDate"), zectrix_todo.get("dueTime"))
 
         priority = Mapper.reverse_map_priority(zectrix_todo.get("priority", 0))
 
@@ -181,11 +192,8 @@ class Mapper:
         }
 
         # 只有存在日期时才写时间字段；清空日期由同步层显式传 null 处理
-        if due_date:
-            result["dueDate"] = due_date
-            result["startDate"] = start_date
-            result["isAllDay"] = is_all_day
-            result["timeZone"] = _LOCAL_TZ_NAME
+        if due_fields:
+            result.update(due_fields)
 
         return result
 

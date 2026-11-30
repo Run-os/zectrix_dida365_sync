@@ -1,4 +1,6 @@
+import json
 import logging
+import os
 import unicodedata
 from io import StringIO
 from src.zectrix_sync.config import Config
@@ -1111,6 +1113,240 @@ def test_timestamp_tie_break_prefers_dida():
         return False
 
 
+def _write_state(path, payload):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False)
+
+
+def _make_v2_fakes(dida_tasks, zectrix_todos):
+    class FakeDidaAPI:
+        def __init__(self):
+            self.tasks = list(dida_tasks)
+            self.updated = []
+            self.completed = []
+            self.created = []
+
+        def get_tasks(self, status=0, project_ids=None):
+            return [t for t in self.tasks if t.get("status", 0) == status]
+
+        def update_task(self, task_id, task_data):
+            self.updated.append((task_id, dict(task_data)))
+            return dict(task_data)
+
+        def complete_task(self, project_id, task_id):
+            self.completed.append(task_id)
+            return {"success": True}
+
+        def create_task(self, task_data):
+            self.created.append(dict(task_data))
+            task = dict(task_data)
+            task["id"] = "new_dida_1"
+            task.setdefault("status", 0)
+            self.tasks.append(task)
+            return task
+
+    class FakeZectrixAPI:
+        def __init__(self):
+            self.todos = [dict(t) for t in zectrix_todos]
+            self.updated_payloads = []
+            self.completed = []
+            self.created = []
+            self.deleted = []
+
+        def get_todos(self, status=None):
+            return [dict(t) for t in self.todos]
+
+        def update_todo(self, todo_id, todo_data):
+            self.updated_payloads.append((todo_id, dict(todo_data)))
+            return dict(todo_data)
+
+        def complete_todo(self, todo_id):
+            self.completed.append(todo_id)
+            return True
+
+        def create_todo(self, todo_data):
+            self.created.append(dict(todo_data))
+            todo = dict(todo_data)
+            todo["id"] = "new_z_1"
+            self.todos.append(todo)
+            return todo
+
+        def delete_todo(self, todo_id):
+            self.deleted.append(todo_id)
+            return True
+
+    return FakeDidaAPI(), FakeZectrixAPI()
+
+
+class V2Config:
+    DIDA_PROJECT_ID = "project_1"
+    sync_completed = True
+    sync_engine = "v2"
+    dry_run = False
+    conflict_prefer = "dida"
+    map_repeat_to_zectrix = False
+    auto_complete_missing = False
+
+
+def test_merge_snapshots_three_way():
+    """三路合并纯函数：单向、冲突、完成态"""
+    from src.zectrix_sync.merge import merge_completed, merge_snapshots
+
+    base = {"title": "旧", "content": "", "due": None,
+            "priority": 0, "completed": False}
+
+    dida_new = dict(base, title="DIDA新")
+    to_zectrix, to_dida, conflicts = merge_snapshots(
+        base, dida_new, dict(base))
+    assert to_zectrix == {"title": "DIDA新"}, to_zectrix
+    assert to_dida == {} and conflicts == []
+
+    zectrix_new = dict(base, title="Zectrix新")
+    to_zectrix, to_dida, conflicts = merge_snapshots(
+        base, dict(base), zectrix_new)
+    assert to_dida == {"title": "Zectrix新"}, to_dida
+    assert to_zectrix == {}
+
+    to_zectrix, to_dida, conflicts = merge_snapshots(
+        base, dida_new, zectrix_new, prefer="dida")
+    assert conflicts == ["title"]
+    assert to_zectrix == {"title": "DIDA新"} and to_dida == {}
+
+    assert merge_completed(
+        base, dict(base, completed=True), dict(base)) is True
+    assert merge_completed(
+        base, dict(base), dict(base, completed=True)) is True
+    return True
+
+
+def test_v2_pull_only_touches_zectrix():
+    """只有 DIDA 改动时，只写 Zectrix，不回写 DIDA"""
+    original, tmp_path = _use_temp_state_file()
+    try:
+        _write_state(tmp_path, {
+            "version": 3,
+            "last_sync_completion_time": 100,
+            "seen_dida_ids": {"d1": "project_1"},
+            "links": {"d1": {"zectrix_id": "z1", "baseline": {
+                "title": "旧标题", "content": "", "due": None,
+                "priority": 0, "completed": False}}},
+        })
+
+        dida_api, zectrix_api = _make_v2_fakes(
+            [{"id": "d1", "projectId": "project_1", "title": "新标题",
+              "content": "", "status": 0, "priority": 0, "kind": "TEXT"}],
+            [{"id": "z1", "title": "旧标题", "description": "[DIDA365:d1]",
+              "completed": False, "priority": 0,
+              "dueDate": None, "dueTime": None}],
+        )
+
+        sync_manager = SyncManager(dida_api, zectrix_api, V2Config())
+        assert sync_manager.sync() is True
+
+        assert any(p.get("title") == "新标题"
+                   for _, p in zectrix_api.updated_payloads), "未回写 Zectrix"
+        assert dida_api.updated == [], f"不该回写 DIDA: {dida_api.updated}"
+        return True
+    finally:
+        _restore_state_file(original, tmp_path)
+
+
+def test_v2_dry_run_writes_nothing():
+    """DRY_RUN 下不调用任何写接口，也不落盘状态"""
+    original, tmp_path = _use_temp_state_file()
+    try:
+        _write_state(tmp_path, {
+            "version": 3,
+            "seen_dida_ids": {"d1": "project_1"},
+            "links": {"d1": {"zectrix_id": "z1", "baseline": {
+                "title": "旧标题", "content": "", "due": None,
+                "priority": 0, "completed": False}}},
+        })
+
+        class DryRunConfig(V2Config):
+            dry_run = True
+
+        with open(tmp_path, encoding="utf-8") as f:
+            state_before = f.read()
+
+        dida_api, zectrix_api = _make_v2_fakes(
+            [{"id": "d1", "projectId": "project_1", "title": "新标题",
+              "content": "", "status": 0, "priority": 0, "kind": "TEXT"}],
+            [{"id": "z1", "title": "旧标题", "description": "[DIDA365:d1]",
+              "completed": False, "priority": 0,
+              "dueDate": None, "dueTime": None}],
+        )
+
+        sync_manager = SyncManager(dida_api, zectrix_api, DryRunConfig())
+        assert sync_manager.sync() is True
+        assert zectrix_api.updated_payloads == []
+        assert dida_api.updated == []
+        with open(tmp_path, encoding="utf-8") as f:
+            assert f.read() == state_before, "DRY_RUN 不应改写状态文件"
+        return True
+    finally:
+        _restore_state_file(original, tmp_path)
+
+
+def test_v2_conflict_prefers_dida():
+    """两端都改同一字段时，按 CONFLICT_PREFER 裁决并计数"""
+    original, tmp_path = _use_temp_state_file()
+    try:
+        _write_state(tmp_path, {
+            "version": 3,
+            "seen_dida_ids": {"d1": "project_1"},
+            "links": {"d1": {"zectrix_id": "z1", "baseline": {
+                "title": "旧标题", "content": "", "due": None,
+                "priority": 0, "completed": False}}},
+        })
+
+        dida_api, zectrix_api = _make_v2_fakes(
+            [{"id": "d1", "projectId": "project_1", "title": "DIDA版",
+              "content": "", "status": 0, "priority": 0, "kind": "TEXT"}],
+            [{"id": "z1", "title": "Zectrix版", "description": "[DIDA365:d1]",
+              "completed": False, "priority": 0,
+              "dueDate": None, "dueTime": None}],
+        )
+
+        sync_manager = SyncManager(dida_api, zectrix_api, V2Config())
+        assert sync_manager.sync() is True
+
+        titles = [p.get("title") for _, p in zectrix_api.updated_payloads]
+        assert "DIDA版" in titles, f"冲突未按 dida 裁决: {titles}"
+        assert dida_api.updated == [], "冲突时不该再回写 DIDA"
+        assert sync_manager.stats.conflicts == 1, \
+            f"冲突计数错误: {sync_manager.stats.conflicts}"
+        return True
+    finally:
+        _restore_state_file(original, tmp_path)
+
+
+def test_v2_bootstrap_aligns_to_dida():
+    """首次没有基线时，以 DIDA 为准对齐并建立基线"""
+    original, tmp_path = _use_temp_state_file()
+    try:
+        dida_api, zectrix_api = _make_v2_fakes(
+            [{"id": "d1", "projectId": "project_1", "title": "DIDA标题",
+              "content": "", "status": 0, "priority": 0, "kind": "TEXT"}],
+            [{"id": "z1", "title": "Zectrix标题", "description": "[DIDA365:d1]",
+              "completed": False, "priority": 0,
+              "dueDate": None, "dueTime": None}],
+        )
+
+        sync_manager = SyncManager(dida_api, zectrix_api, V2Config())
+        assert sync_manager.sync() is True
+
+        titles = [p.get("title") for _, p in zectrix_api.updated_payloads]
+        assert titles == ["DIDA标题"], f"未按 DIDA 对齐: {titles}"
+
+        with open(tmp_path, encoding="utf-8") as f:
+            saved = json.load(f)
+        assert "d1" in (saved.get("links") or {}), "基线未写入状态文件"
+        return True
+    finally:
+        _restore_state_file(original, tmp_path)
+
+
 def main():
     """运行所有测试"""
     logger.info("开始测试...")
@@ -1166,7 +1402,14 @@ def main():
     # 测试时间戳平局时以 DIDA 为准
     tie_break_test = test_timestamp_tie_break_prefers_dida()
 
-    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test and all_day_test and timed_task_test and repeat_rule_test and tie_break_test:
+    # v2 三路合并：纯函数、单向、dry-run、冲突、首次建基线
+    merge_test = test_merge_snapshots_three_way()
+    v2_pull_test = test_v2_pull_only_touches_zectrix()
+    v2_dry_run_test = test_v2_dry_run_writes_nothing()
+    v2_conflict_test = test_v2_conflict_prefers_dida()
+    v2_bootstrap_test = test_v2_bootstrap_aligns_to_dida()
+
+    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test and all_day_test and timed_task_test and repeat_rule_test and tie_break_test and merge_test and v2_pull_test and v2_dry_run_test and v2_conflict_test and v2_bootstrap_test:
         logger.info("所有测试通过！")
     else:
         logger.error("测试失败！")

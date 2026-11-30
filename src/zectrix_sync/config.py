@@ -63,6 +63,14 @@ class Config:
         self.map_repeat_to_zectrix = os.getenv(
             "MAP_REPEAT_TO_ZECTRIX", "false").lower() == "true"
 
+        # 同步引擎：v1=时间戳竞争（默认，当前线上行为），v2=基线三路合并
+        self.sync_engine = str(os.getenv("SYNC_ENGINE", "v1")).strip().lower()
+        # v2 专用：只打印动作不写远端、不落盘
+        self.dry_run = os.getenv("DRY_RUN", "false").lower() == "true"
+        # v2 专用：两端同时修改同一字段时以哪端为准（dida / zectrix）
+        self.conflict_prefer = str(
+            os.getenv("CONFLICT_PREFER", "dida")).strip().lower()
+
         # 验证必要的配置
         if not self.api_key:
             raise ValueError("API_KEY is required")

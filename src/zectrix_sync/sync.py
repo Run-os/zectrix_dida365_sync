@@ -1,12 +1,14 @@
 import json
 import logging
 import os
-import unicodedata
-from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from .error_handler import AuthError
+from .errors import SyncAborted
+from .logfmt import display_width, fit_display_width, format_task_log
 from .mapper import Mapper
+from .state import SyncState
+from .stats import SyncStats
 
 logger = logging.getLogger(__name__)
 
@@ -14,37 +16,6 @@ _PROJECT_ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 )
 _SYNC_STATE_FILE = os.path.join(_PROJECT_ROOT, "data", "sync_state.json")
-
-_STATE_VERSION = 2
-# 历史见过的 DIDA 任务 ID 上限，用于识别「本轮没返回但历史上存在」的任务
-_MAX_SEEN_DIDA_IDS = 10000
-
-
-class SyncAborted(Exception):
-    """本轮同步无法安全继续，此时不允许推进同步屏障"""
-    pass
-
-
-@dataclass
-class SyncStats:
-    """单轮同步的计数，用于汇总日志与退出码判定"""
-    created_zectrix: int = 0
-    created_dida: int = 0
-    updated_zectrix: int = 0
-    updated_dida: int = 0
-    completed_linked: int = 0
-    deleted_zectrix: int = 0
-    skipped: int = 0
-    orphan: int = 0
-    failed: int = 0
-
-    def as_text(self):
-        return (
-            f"新建Zectrix {self.created_zectrix} / 新建DIDA {self.created_dida} / "
-            f"更新Zectrix {self.updated_zectrix} / 更新DIDA {self.updated_dida} / "
-            f"完成联动 {self.completed_linked} / 删除Zectrix {self.deleted_zectrix} / "
-            f"跳过 {self.skipped} / 待确认 {self.orphan} / 失败 {self.failed}"
-        )
 
 
 class SyncManager:
@@ -58,59 +29,20 @@ class SyncManager:
         self.stats = SyncStats()
         self._orphan_completed = 0
 
-        state = self._load_state()
-        self.last_sync_completion_time = state.get(
-            "last_sync_completion_time")
-        self.seen_dida_ids = dict(state.get("seen_dida_ids") or {})
+        self.state = SyncState(_SYNC_STATE_FILE)
+        self.last_sync_completion_time = self.state.last_sync_completion_time
+        self.seen_dida_ids = self.state.seen
 
     # ------------------------------------------------------------------
     # 状态文件
     # ------------------------------------------------------------------
-    def _load_state(self):
-        """读取状态文件；兼容只有 last_sync_completion_time 的旧格式"""
-        try:
-            if not os.path.exists(_SYNC_STATE_FILE):
-                return {}
-            with open(_SYNC_STATE_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {}
-        except Exception as e:
-            logger.warning(f"读取同步状态失败，按初始状态处理: {str(e)}")
-            return {}
-
     def _save_state(self):
-        """原子写入状态：同步完成时间 + 已见过的 DIDA 任务 ID"""
-        ts = int(datetime.now(timezone.utc).timestamp())
-
-        if len(self.seen_dida_ids) > _MAX_SEEN_DIDA_IDS:
-            keep = list(self.seen_dida_ids.items())[-_MAX_SEEN_DIDA_IDS:]
-            self.seen_dida_ids = dict(keep)
-
-        payload = {
-            "version": _STATE_VERSION,
-            "last_sync_completion_time": ts,
-            "seen_dida_ids": self.seen_dida_ids,
-        }
-
-        try:
-            os.makedirs(os.path.dirname(_SYNC_STATE_FILE), exist_ok=True)
-            tmp_path = _SYNC_STATE_FILE + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False)
-            os.replace(tmp_path, _SYNC_STATE_FILE)
-            self.last_sync_completion_time = ts
-        except Exception as e:
-            logger.warning(f"保存同步状态失败: {str(e)}")
+        """落盘状态：同步完成时间 + 已见过的 DIDA 任务 ID + 关联基线"""
+        self.state.save()
 
     def _remember_dida_ids(self, dida_tasks):
-        """记录本轮见到的 DIDA 任务 ID（保序，便于按上限裁剪）"""
-        for task in dida_tasks:
-            dida_id = task.get("id")
-            if not dida_id:
-                continue
-            # 先删后插，让最近见到的排到末尾
-            self.seen_dida_ids.pop(dida_id, None)
-            self.seen_dida_ids[dida_id] = task.get("projectId") or ""
+        """记录本轮见到的 DIDA 任务 ID"""
+        self.state.remember_dida_tasks(dida_tasks)
 
     # ------------------------------------------------------------------
     # 通用工具
@@ -146,41 +78,17 @@ class SyncManager:
     @classmethod
     def _format_task_log(cls, task_name, status_msg):
         """统一任务日志格式：任务名按显示宽度左对齐，状态字段独立"""
-        fitted_name = cls._fit_display_width(task_name, cls._TASK_NAME_WIDTH)
-        return f"任务：{fitted_name} 状态：{status_msg}"
+        return format_task_log(task_name, status_msg)
 
     @staticmethod
     def _display_width(text):
         """按终端显示宽度计算文本长度：中文等宽字符=2，英文等窄字符=1。"""
-        total = 0
-        for ch in str(text or ""):
-            if unicodedata.combining(ch):
-                continue
-            total += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-        return total
+        return display_width(text)
 
     @classmethod
     def _fit_display_width(cls, text, target_width):
         """将任务名裁剪并补空格到指定显示宽度，保证状态列垂直对齐。"""
-        value = str(text or "")
-        if target_width <= 0:
-            return ""
-
-        if cls._display_width(value) > target_width:
-            suffix = "..."
-            suffix_width = cls._display_width(suffix)
-            kept = []
-            used_width = 0
-            for ch in value:
-                ch_width = cls._display_width(ch)
-                if used_width + ch_width + suffix_width > target_width:
-                    break
-                kept.append(ch)
-                used_width += ch_width
-            value = "".join(kept) + suffix
-
-        pad_size = max(0, target_width - cls._display_width(value))
-        return value + (" " * pad_size)
+        return fit_display_width(text, target_width)
 
     def _log_task_info(self, task_name, status_msg):
         logger.info(self._format_task_log(task_name, status_msg))
@@ -685,6 +593,10 @@ class SyncManager:
 
     def sync(self):
         """执行一次同步；返回 True 表示本轮完整成功"""
+        engine = str(getattr(self.config, "sync_engine", "v1")).lower()
+        if engine == "v2":
+            return self._sync_with_v2()
+
         logger.info("🔄 同步任务开始")
         logger.info(
             "================================================================")
@@ -715,3 +627,49 @@ class SyncManager:
         self._save_state()
         logger.info("✅ 同步任务全部完成")
         return True
+
+    # ------------------------------------------------------------------
+    # v2 引擎（基线三路合并）
+    # ------------------------------------------------------------------
+    def _sync_with_v2(self):
+        from .syncer_v2 import SyncV2
+
+        service = SyncV2(self.dida_api, self.zectrix_api, self.config,
+                         self.state)
+        self.stats = service.stats
+
+        logger.info("🔄 同步任务开始（v2 三路合并引擎）")
+        logger.info(
+            "================================================================")
+
+        try:
+            service.run()
+        except SyncAborted as e:
+            logger.error(f"⛔ 本轮同步中止，未推进同步屏障：{e}")
+            logger.info(f"📊 统计：{service.stats.as_text()}")
+            return False
+        except AuthError as e:
+            logger.error(f"⛔ 认证失败，本轮同步中止：{e}")
+            logger.info(f"📊 统计：{service.stats.as_text()}")
+            return False
+        except Exception as e:
+            logger.error(f"❌ 同步失败：{str(e)}")
+            logger.info(f"📊 统计：{service.stats.as_text()}")
+            raise
+
+        logger.info(f"📊 统计：{service.stats.as_text()}")
+
+        if service.stats.failed:
+            logger.warning(
+                f"⚠️ 本轮有 {service.stats.failed} 处写操作失败，"
+                f"未推进同步屏障，下一轮会重试")
+            return False
+
+        if service.dry_run:
+            logger.info("🧪 DRY-RUN：未写入远端数据，也未更新状态文件")
+            return True
+
+        self._save_state()
+        logger.info("✅ 同步任务全部完成")
+        return True
+
