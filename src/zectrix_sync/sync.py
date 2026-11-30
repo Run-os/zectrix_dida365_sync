@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import time
 from datetime import datetime, timezone
 
 from .error_handler import AuthError
@@ -236,7 +237,7 @@ class SyncManager:
         if not getattr(self.config, "auto_complete_missing", False):
             self._log_task_warning(
                 title,
-                f"DIDA 任务 {dida_id} 未找到，已跳过（AUTO_COMPLETE_MISSING=false）")
+                f"DIDA 任务 {dida_id} 未找到（AUTO_COMPLETE_MISSING=false），跳过")
             return
 
         if zectrix_todo.get("completed") or not zectrix_todo_id:
@@ -246,11 +247,11 @@ class SyncManager:
         if self._orphan_completed >= max_auto:
             self._log_task_warning(
                 title,
-                f"DIDA 任务 {dida_id} 未找到，超过单轮自动完成上限 {max_auto}，跳过")
+                f"已达单轮自动完成上限 {max_auto}，DIDA 任务 {dida_id} 仍未找到")
             return
 
         logger.info(
-            f"完成态联动：DIDA365任务不存在，标记Zectrix任务完成，任务ID：{zectrix_todo_id}")
+            f"完成联动：DIDA365 任务不存在 → 标记 Zectrix 完成，任务 {zectrix_todo_id}")
         if self.zectrix_api.complete_todo(zectrix_todo_id):
             zectrix_todo["completed"] = True
             self._orphan_completed += 1
@@ -323,13 +324,13 @@ class SyncManager:
                     "projectId") or self.config.DIDA_PROJECT_ID
                 task_title = dida_task.get("title", "")
                 logger.info(
-                    f"完成态联动：Zectrix任务已完成，标记DIDA365任务完成，"
-                    f"任务ID：{dida_id}，任务标题：{task_title}")
+                    f"完成联动：Zectrix 已完成 → 标记 DIDA365 完成，"
+                    f"任务 {dida_id}，标题：{task_title}")
                 result = self.dida_api.complete_task(project_id, dida_id)
                 if result is None:
                     self.stats.failed += 1
                     logger.warning(
-                        f"完成态联动失败：DIDA365任务完成失败，任务ID：{dida_id}")
+                        f"失败：完成联动未成功，DIDA365 任务 {dida_id}")
                 else:
                     dida_task["status"] = 2
                     self.stats.completed_linked += 1
@@ -358,7 +359,7 @@ class SyncManager:
                 existing_todo = zectrix_todo_map[dida_id]
 
                 if self._is_fingerprint_unchanged(dida_task, existing_todo):
-                    self._log_task_info(title, "→ 核心字段未变化，跳过")
+                    self._log_task_info(title, "核心字段未变化，跳过")
                     self.stats.skipped += 1
                     continue
 
@@ -370,12 +371,12 @@ class SyncManager:
                     self.stats.skipped += 1
                     continue
 
-                self._log_task_info(title, "DIDA365 ➡️ Zectrix")
+                self._log_task_info(title, "DIDA365 → Zectrix")
                 result = self.zectrix_api.update_todo(
                     existing_todo.get("id"), zectrix_todo_data)
                 if result is None:
                     self.stats.failed += 1
-                    self._log_task_warning(title, "❌ Zectrix 更新失败")
+                    self._log_task_warning(title, "更新 Zectrix 未成功")
                     continue
                 self.stats.updated_zectrix += 1
 
@@ -386,15 +387,15 @@ class SyncManager:
                         self.stats.completed_linked += 1
                     else:
                         self.stats.failed += 1
-                        self._log_task_warning(title, "❌ 状态切换失败")
+                        self._log_task_warning(title, "切换完成态未成功")
                 continue
 
             # 创建新待办
-            self._log_task_info(title, "✏️ Zectrix 新建")
+            self._log_task_info(title, "新建到 Zectrix")
             created = self.zectrix_api.create_todo(zectrix_todo_data)
             if created is None:
                 self.stats.failed += 1
-                self._log_task_warning(title, "❌ Zectrix 新建失败")
+                self._log_task_warning(title, "新建 Zectrix 未成功")
                 continue
             self.stats.created_zectrix += 1
 
@@ -410,7 +411,7 @@ class SyncManager:
                     self.stats.completed_linked += 1
                 else:
                     self.stats.failed += 1
-                    self._log_task_warning(title, "❌ 新建后置为完成失败")
+                    self._log_task_warning(title, "新建成功但标记完成未成功")
 
             if created_id:
                 zectrix_todo_map[dida_id] = created
@@ -453,7 +454,7 @@ class SyncManager:
                     continue
 
                 if self._is_fingerprint_unchanged(original_task, zectrix_todo):
-                    self._log_task_info(title, "→ 核心字段未变化，跳过")
+                    self._log_task_info(title, "核心字段未变化，跳过")
                     self.stats.skipped += 1
                     continue
 
@@ -474,11 +475,11 @@ class SyncManager:
 
                 if not self.should_update_from_zectrix(
                         zectrix_update_date, dida_modified_time):
-                    self._log_task_info(title, "DIDA365 较新，跳过更新")
+                    self._log_task_info(title, "DIDA365 较新，跳过")
                     self.stats.skipped += 1
                     continue
 
-                self._log_task_info(title, "Zectrix ➡️ DIDA365")
+                self._log_task_info(title, "Zectrix → DIDA365")
                 dida_task_data.setdefault("id", dida_id)
                 dida_task_data.setdefault(
                     "projectId", original_task.get("projectId"))
@@ -495,13 +496,13 @@ class SyncManager:
 
                 if self.dida_api.update_task(dida_id, dida_task_data) is None:
                     self.stats.failed += 1
-                    self._log_task_warning(title, "❌ DIDA365 更新失败")
+                    self._log_task_warning(title, "更新 DIDA365 未成功")
                 else:
                     self.stats.updated_dida += 1
                 continue
 
             # 无标记：Zectrix 侧新建任务，推到 DIDA
-            self._log_task_info(title, "✏️ DIDA365 新建")
+            self._log_task_info(title, "新建到 DIDA365")
             dida_task_data.pop("id", None)
             dida_task_data["projectId"] = self.config.DIDA_PROJECT_ID
 
@@ -513,7 +514,7 @@ class SyncManager:
             result = self.dida_api.create_task(dida_task_data)
             if result is None:
                 self.stats.failed += 1
-                self._log_task_warning(title, "❌ DIDA365 新建失败")
+                self._log_task_warning(title, "新建 DIDA365 未成功")
                 continue
             self.stats.created_dida += 1
 
@@ -530,7 +531,7 @@ class SyncManager:
             if self.zectrix_api.update_todo(
                     zectrix_todo_id, {"description": updated_description}) is None:
                 self.stats.failed += 1
-                self._log_task_warning(title, "DIDA ID 回写 Zectrix 失败")
+                self._log_task_warning(title, "回写 DIDA ID 到 Zectrix 未成功")
             else:
                 zectrix_todo["description"] = updated_description
 
@@ -580,14 +581,12 @@ class SyncManager:
         deleted_repeating_ids = self._sync_completion_state(
             dida_task_map, zectrix_todos)
 
-        logger.info(
-            "================================================================")
-        logger.info("💡DIDA365 To Zectrix 同步检查中...")
+        logger.info("-" * 64)
+        logger.info(f"① 检查 DIDA365 侧（→ Zectrix），DIDA365 共 {len(syncable_dida_tasks)} 条")
         self._sync_dida_to_zectrix(syncable_dida_tasks, zectrix_todo_map)
 
-        logger.info(
-            "================================================================")
-        logger.info("💡Zectrix To DIDA365 同步检查中...")
+        logger.info("-" * 64)
+        logger.info(f"② 检查 Zectrix 侧（→ DIDA365），Zectrix 共 {len(zectrix_todos)} 条")
         self._sync_zectrix_to_dida(
             zectrix_todos, dida_task_map, deleted_repeating_ids)
 
@@ -597,35 +596,34 @@ class SyncManager:
         if engine == "v2":
             return self._sync_with_v2()
 
-        logger.info("🔄 同步任务开始")
-        logger.info(
-            "================================================================")
+        started = time.monotonic()
+        self._log_run_header("v1 时间戳竞争引擎")
 
         try:
             self.bidirectional_sync()
         except SyncAborted as e:
-            logger.error(f"⛔ 本轮同步中止，未推进同步屏障：{e}")
-            logger.info(f"📊 统计：{self.stats.as_text()}")
+            self._log_aborted(e, started)
             return False
         except AuthError as e:
-            logger.error(f"⛔ 认证失败，本轮同步中止：{e}")
-            logger.info(f"📊 统计：{self.stats.as_text()}")
+            self._log_aborted(f"认证失败：{e}", started)
             return False
         except Exception as e:
             logger.error(f"❌ 同步失败：{str(e)}")
-            logger.info(f"📊 统计：{self.stats.as_text()}")
+            logger.info(f"📊 本轮结果：{self.stats.as_summary()}"
+                        f"（耗时 {time.monotonic() - started:.1f}s）")
             raise
 
-        logger.info(f"📊 统计：{self.stats.as_text()}")
+        logger.info(f"📊 本轮结果：{self.stats.as_summary()}"
+                    f"（耗时 {time.monotonic() - started:.1f}s）")
 
         if self.stats.failed:
             logger.warning(
-                f"⚠️ 本轮有 {self.stats.failed} 处写操作失败，"
+                f"⚠️ 本轮有 {self.stats.failed} 处写入失败，"
                 f"未推进同步屏障，下一轮会重试")
             return False
 
         self._save_state()
-        logger.info("✅ 同步任务全部完成")
+        logger.info("✅ 同步完成")
         return True
 
     # ------------------------------------------------------------------
@@ -638,38 +636,65 @@ class SyncManager:
                          self.state)
         self.stats = service.stats
 
-        logger.info("🔄 同步任务开始（v2 三路合并引擎）")
-        logger.info(
-            "================================================================")
+        started = time.monotonic()
+        self._log_run_header("v2 三路合并引擎")
 
         try:
             service.run()
         except SyncAborted as e:
-            logger.error(f"⛔ 本轮同步中止，未推进同步屏障：{e}")
-            logger.info(f"📊 统计：{service.stats.as_text()}")
+            self._log_aborted(e, started)
             return False
         except AuthError as e:
-            logger.error(f"⛔ 认证失败，本轮同步中止：{e}")
-            logger.info(f"📊 统计：{service.stats.as_text()}")
+            self._log_aborted(f"认证失败：{e}", started)
             return False
         except Exception as e:
             logger.error(f"❌ 同步失败：{str(e)}")
-            logger.info(f"📊 统计：{service.stats.as_text()}")
+            logger.info(f"📊 本轮结果：{service.stats.as_summary()}"
+                        f"（耗时 {time.monotonic() - started:.1f}s）")
             raise
 
-        logger.info(f"📊 统计：{service.stats.as_text()}")
+        elapsed = time.monotonic() - started
+        logger.info(f"📊 本轮结果：{service.stats.as_summary()}"
+                    f"（耗时 {elapsed:.1f}s）")
 
         if service.stats.failed:
             logger.warning(
-                f"⚠️ 本轮有 {service.stats.failed} 处写操作失败，"
+                f"⚠️ 本轮有 {service.stats.failed} 处写入失败，"
                 f"未推进同步屏障，下一轮会重试")
             return False
 
         if service.dry_run:
-            logger.info("🧪 DRY-RUN：未写入远端数据，也未更新状态文件")
+            logger.info("🧪 DRY-RUN 结束：未写入远端数据，也未更新状态文件")
             return True
 
         self._save_state()
-        logger.info("✅ 同步任务全部完成")
+        logger.info("✅ 同步完成")
         return True
+
+    # ------------------------------------------------------------------
+    # 运行上下文日志
+    # ------------------------------------------------------------------
+    def _log_run_header(self, engine_name):
+        """每轮开头的固定抬头：引擎 + 本次生效的配置，便于事后对账"""
+        logger.info(f"🔄 同步任务开始（{engine_name}）")
+        logger.info(f"   {self._describe_run_context()}")
+
+    def _describe_run_context(self):
+        project_ids = getattr(self.config, "dida_project_ids", None) or []
+        scope = f"{len(project_ids)} 个清单" if project_ids else "全部清单"
+        completed = ("同步" if getattr(self.config, "sync_completed", False)
+                     else "不同步")
+
+        engine = str(getattr(self.config, "sync_engine", "v1")).strip().lower()
+        want_dry_run = bool(getattr(self.config, "dry_run", False))
+        # DRY_RUN 只有 v2 实现；v1 下若照抄「只读」会误导，必须如实告警
+        if want_dry_run and engine != "v2":
+            logger.warning("⚠️ DRY_RUN 仅在 v2 引擎生效，v1 下本轮仍会真实写入")
+        mode = "DRY-RUN（只读）" if (want_dry_run and engine == "v2") else "真写"
+        return f"范围：{scope} · 已完成任务：{completed} · 模式：{mode}"
+
+    def _log_aborted(self, reason, started):
+        logger.error(f"⛔ 本轮已中止，未推进同步屏障：{reason}")
+        logger.info(f"📊 本轮结果：{self.stats.as_summary()}"
+                    f"（耗时 {time.monotonic() - started:.1f}s）")
 

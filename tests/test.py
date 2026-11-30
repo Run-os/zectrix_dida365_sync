@@ -852,8 +852,9 @@ def test_complete_linkage_log_includes_title():
             sync_logger.removeHandler(handler)
 
         log_text = log_stream.getvalue()
-        assert "完成态联动：Zectrix任务已完成，标记DIDA365任务完成" in log_text, "未触发完成态联动日志"
-        assert "任务标题：联动测试任务" in log_text, f"完成态联动日志未包含标题: {log_text}"
+        assert "完成联动：Zectrix 已完成 → 标记 DIDA365 完成" in log_text, \
+            f"未触发完成联动日志: {log_text}"
+        assert "标题：联动测试任务" in log_text, f"完成联动日志未包含标题: {log_text}"
         return True
     except Exception as e:
         logger.error(f"完成态联动日志标题测试失败: {str(e)}")

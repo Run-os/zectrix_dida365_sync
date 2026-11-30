@@ -26,12 +26,11 @@ def main():
         # 初始化同步管理器
         sync_manager = SyncManager(dida_api, zectrix_api, config)
 
-        # 执行一次同步
-        logger.info("开始执行初始同步...")
+        # 执行一次同步（抬头、统计、耗时都由同步层输出）
         if not sync_manager.sync():
             exit_code = 1
     except Exception as e:
-        logger.error(f"同步服务启动失败: {str(e)}")
+        logger.error(f"❌ 启动失败，本轮未执行同步：{str(e)}")
         exit_code = 1
     finally:
         logging.shutdown()

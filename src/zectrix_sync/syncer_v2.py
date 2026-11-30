@@ -54,11 +54,45 @@ class SyncV2:
     def _warn(self, title, message):
         logger.warning(format_task_log(title, message))
 
+    _FIELD_NAMES = {
+        "title": "标题", "content": "内容", "due": "日期", "priority": "优先级",
+    }
+
+    @classmethod
+    def _fields_text(cls, fields):
+        """['title','due'] -> '标题、日期'"""
+        return "、".join(cls._FIELD_NAMES.get(f, f) for f in fields)
+
+    @staticmethod
+    def _done_text(completed):
+        return "已完成" if completed else "未完成"
+
+    @classmethod
+    def _describe_conflicts(cls, fields, dida, zectrix):
+        """只打印冲突字段的两端取值，不倾倒整个快照字典"""
+        parts = []
+        for field in fields:
+            name = cls._FIELD_NAMES.get(field, field)
+            parts.append(
+                f"{name} DIDA365={cls._show_value(dida.get(field))}"
+                f" / Zectrix={cls._show_value(zectrix.get(field))}")
+        return "；".join(parts)
+
+    @staticmethod
+    def _show_value(value):
+        if value is None or value == "" or value == []:
+            return "空"
+        if isinstance(value, (tuple, list)) and len(value) == 2:
+            date_text, time_text = value
+            return f"{date_text} {time_text}" if time_text else f"{date_text}（全天）"
+        return str(value)
+
     # ------------------------------------------------------------------
     # 写入包装（统一处理 dry-run 与失败计数）
     # ------------------------------------------------------------------
     def _write(self, action, func):
         if self.dry_run:
+            self.stats.planned += 1
             logger.info(f"[DRY-RUN] 跳过写入：{action}")
             return True
         try:
@@ -138,11 +172,13 @@ class SyncV2:
                 unmarked_todos.append(todo)
 
         logger.info("-" * 64)
-        logger.info("💡DIDA365 To Zectrix 同步检查中...")
+        logger.info(f"① 检查 DIDA365 侧（→ Zectrix），DIDA365 共 {len(dida_map)} 条")
+        skipped_kinds = {}
         for dida_id, task in dida_map.items():
             if not self._is_syncable(task):
-                self._info(task.get("title"),
-                           f"kind={task.get('kind')}，跳过非同步类型")
+                kind = str(task.get("kind") or "UNKNOWN").strip().upper()
+                skipped_kinds[kind] = skipped_kinds.get(kind, 0) + 1
+                self.stats.skipped += 1
                 continue
 
             todo = zectrix_by_marker.get(dida_id)
@@ -153,8 +189,14 @@ class SyncV2:
             else:
                 self._create_zectrix_todo(task)
 
+        if skipped_kinds:
+            logger.info(f"   跳过非任务类型：{self._describe_kinds(skipped_kinds)}")
+
         logger.info("-" * 64)
-        logger.info("💡Zectrix To DIDA365 同步检查中...")
+        logger.info(
+            f"② 检查 Zectrix 侧（→ DIDA365），Zectrix 共 "
+            f"{len(zectrix_by_marker) + len(unmarked_todos)} 条"
+            f"（带标记 {len(zectrix_by_marker)}）")
         for dida_id, todo in zectrix_by_marker.items():
             if dida_id in dida_map:
                 continue
@@ -170,6 +212,15 @@ class SyncV2:
 
         return self.stats
 
+    _KIND_NAMES = {"NOTE": "笔记", "TEXT": "任务", "CHECKLIST": "清单任务"}
+
+    @classmethod
+    def _describe_kinds(cls, counter):
+        """把 {'NOTE': 2} 说成「笔记 2 条」，避免直接暴露接口枚举值"""
+        return "、".join(
+            f"{cls._KIND_NAMES.get(kind, kind)} {count} 条"
+            for kind, count in counter.items())
+
     # ------------------------------------------------------------------
     # 一对一合并
     # ------------------------------------------------------------------
@@ -183,7 +234,7 @@ class SyncV2:
             # 首次见到这一对（升级或历史遗留的 marker）：以 DIDA 为准建立基线，
             # 不做双向回推，避免升级瞬间把两边都改一遍。
             if dida != zectrix:
-                self._info(title, "首次建立基线，以 DIDA365 为准对齐 Zectrix")
+                self._info(title, "首次建基线，以 DIDA365 为准对齐")
                 if not self._apply_to_zectrix(todo, dida, dida_id):
                     self.stats.failed += 1
                     return
@@ -202,7 +253,7 @@ class SyncV2:
         # （与 v1 策略一致；开启重复规则映射后由设备端自己滚周期，不能再删）
         if (zectrix["completed"] and self._is_recurring(task)
                 and not getattr(self.config, "map_repeat_to_zectrix", False)):
-            self._info(title, "重复任务且Zectrix已完成，删除Zectrix旧周期任务")
+            self._info(title, "删除 Zectrix 旧周期（重复任务已完成）")
             if self._write(
                     f"删除 Zectrix 待办 {todo.get('id')}",
                     lambda: self.zectrix_api.delete_todo(todo.get("id"))):
@@ -220,16 +271,14 @@ class SyncV2:
 
         if conflicts:
             self.stats.conflicts += len(conflicts)
-            self._warn(
-                title,
-                f"两端同时修改了 {'/'.join(conflicts)}，按 {self.prefer} 裁决")
-            logger.info(
-                f"    冲突详情：基线={baseline} DIDA={dida} Zectrix={zectrix}")
+            names = "、".join(self._FIELD_NAMES.get(f, f) for f in conflicts)
+            self._warn(title, f"两端都改了{names}，已按 {self.prefer} 裁决")
+            logger.info(f"   冲突明细：{self._describe_conflicts(conflicts, dida, zectrix)}")
 
         ok = True
 
         if to_zectrix:
-            self._info(title, f"DIDA365 ➡️ Zectrix（{','.join(to_zectrix)}）")
+            self._info(title, f"DIDA365 → Zectrix，更新{self._fields_text(to_zectrix)}")
             if self._apply_to_zectrix(todo, apply_changes(zectrix, to_zectrix),
                                       dida_id):
                 self.stats.updated_zectrix += 1
@@ -237,7 +286,7 @@ class SyncV2:
                 ok = False
 
         if to_dida:
-            self._info(title, f"Zectrix ➡️ DIDA365（{','.join(to_dida)}）")
+            self._info(title, f"Zectrix → DIDA365，更新{self._fields_text(to_dida)}")
             if self._apply_to_dida(task, apply_changes(dida, to_dida)):
                 self.stats.updated_dida += 1
             else:
@@ -247,7 +296,7 @@ class SyncV2:
         if target_completed != zectrix["completed"]:
             self._info(
                 title,
-                f"完成态：Zectrix {zectrix['completed']} → {target_completed}")
+                f"完成联动：Zectrix {self._done_text(zectrix['completed'])} → {self._done_text(target_completed)}")
             if self._set_zectrix_completed(todo, target_completed):
                 self.stats.completed_linked += 1
             else:
@@ -255,14 +304,14 @@ class SyncV2:
 
         if target_completed != dida["completed"]:
             if target_completed:
-                self._info(title, "完成态：标记 DIDA365 完成")
+                self._info(title, "标记 DIDA365 完成")
                 if self._complete_dida(task):
                     self.stats.completed_linked += 1
                 else:
                     ok = False
             else:
                 # DIDA 没有「取消完成」接口，只能保持现状并告警
-                self._warn(title, "DIDA365 不支持取消完成，需在滴答中手动取消")
+                self._warn(title, "DIDA365 无取消完成接口，需在滴答手动取消")
                 final_completed = dida["completed"]
 
         if not ok:
@@ -343,15 +392,16 @@ class SyncV2:
         if due:
             payload["dueDate"], payload["dueTime"] = due[0], due[1]
 
-        self._info(title, "✏️ Zectrix 新建")
+        self._info(title, "新建到 Zectrix")
         if self.dry_run:
+            self.stats.planned += 1
             logger.info("[DRY-RUN] 跳过写入：新建 Zectrix 待办")
             return
 
         created = self.zectrix_api.create_todo(payload)
         if created is None:
             self.stats.failed += 1
-            self._warn(title, "❌ Zectrix 新建失败")
+            self._warn(title, "新建 Zectrix 未成功")
             return
         self.stats.created_zectrix += 1
 
@@ -385,21 +435,22 @@ class SyncV2:
         if repeat_flag:
             payload["repeatFlag"] = repeat_flag
 
-        self._info(title, "✏️ DIDA365 新建")
+        self._info(title, "新建到 DIDA365")
         if self.dry_run:
+            self.stats.planned += 1
             logger.info("[DRY-RUN] 跳过写入：新建 DIDA 任务")
             return
 
         created = self.dida_api.create_task(payload)
         if created is None:
             self.stats.failed += 1
-            self._warn(title, "❌ DIDA365 新建失败")
+            self._warn(title, "新建 DIDA365 未成功")
             return
         self.stats.created_dida += 1
 
         created_id = self._extract_id(created)
         if not created_id:
-            self._warn(title, "新建成功但未返回任务 ID，无法回写关联标记")
+            self._warn(title, "已新建但未返回任务 ID，无法回写标记")
             return
 
         # 回写关联标记
@@ -409,7 +460,7 @@ class SyncV2:
                 lambda: self.zectrix_api.update_todo(
                     todo.get("id"), {"description": description})):
             self.stats.failed += 1
-            self._warn(title, "DIDA ID 回写 Zectrix 失败")
+            self._warn(title, "回写 DIDA ID 到 Zectrix 未成功")
             return
         self.stats.updated_zectrix += 1
 
@@ -436,12 +487,12 @@ class SyncV2:
         if not getattr(self.config, "auto_complete_missing", False):
             self._warn(
                 title,
-                f"DIDA 任务 {dida_id} 未找到，已跳过（AUTO_COMPLETE_MISSING=false）")
+                f"DIDA 任务 {dida_id} 未找到（AUTO_COMPLETE_MISSING=false），跳过")
             return
 
         max_auto = getattr(self.config, "max_auto_complete", 3)
         if self._orphan_completed >= max_auto:
-            self._warn(title, f"未找到任务数超过单轮上限 {max_auto}，跳过")
+            self._warn(title, f"已达单轮自动完成上限 {max_auto}，跳过")
             return
 
         if self._set_zectrix_completed(todo, True):
