@@ -2,6 +2,13 @@ import os
 from dotenv import load_dotenv
 
 
+def _split_csv(value):
+    """把逗号分隔的配置值解析成列表"""
+    if not value:
+        return []
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
 class Config:
     def __init__(self):
         # 加载环境变量
@@ -33,6 +40,22 @@ class Config:
         self.DIDA_PROJECT_ID = os.getenv("DIDA_PROJECT_ID", "inbox")  # 默认收集箱
         self.sync_completed = os.getenv(
             "SYNC_COMPLETED", "false").lower() == "true"  # 默认同步已完成任务
+
+        # 读取范围：留空表示读取账号下所有清单（保持旧行为）。
+        # 填了则只读取这些清单，格式为逗号分隔的 projectId 或 inboxId。
+        # DIDA 的 filter 接口支持 projectIds 参数，可避免其他清单任务混入设备。
+        self.dida_project_ids = _split_csv(os.getenv("DIDA_PROJECT_IDS", ""))
+
+        # 当 Zectrix 任务带 DIDA 标记、但本轮在 DIDA 侧找不到对应任务时，
+        # 是否自动把 Zectrix 任务标记完成。
+        # 默认关闭：filter 接口最多返回 200 条，任务"找不到"也可能只是被挤出
+        # 结果集，自动完成会造成不可逆的误标。
+        self.auto_complete_missing = os.getenv(
+            "AUTO_COMPLETE_MISSING", "false").lower() == "true"
+        try:
+            self.max_auto_complete = int(os.getenv("MAX_AUTO_COMPLETE", "3"))
+        except ValueError:
+            self.max_auto_complete = 3
 
         # 验证必要的配置
         if not self.api_key:

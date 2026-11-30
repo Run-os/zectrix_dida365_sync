@@ -2,3 +2,5 @@
 __pycache__
 logs
 sync_state.json
+# 本地工作记忆与临时产物，不进入公开仓库
+.workbuddy/

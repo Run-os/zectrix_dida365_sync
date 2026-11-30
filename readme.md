@@ -50,8 +50,11 @@ pip install -r requirements.txt
 | API_KEY         | 是   | 无                                | Zectrix API Key                  |
 | DEVICE_ID       | 是   | 无                                | Zectrix 设备 ID，通常是 MAC 地址 |
 | DIDA_TOKEN      | 是   | 无                                | DIDA365 Bearer Token             |
-| DIDA_PROJECT_ID | 是   | inbox                             | DIDA365 目标项目 ID              |
+| DIDA_PROJECT_ID | 是   | inbox                             | DIDA365 默认项目 ID（新建任务用） |
+| DIDA_PROJECT_IDS | 否  | 空                                | 只同步这些清单，逗号分隔；留空=全部清单 |
 | SYNC_COMPLETED  | 否   | false                             | 是否同步已完成任务               |
+| AUTO_COMPLETE_MISSING | 否 | false                        | DIDA 侧找不到对应任务时是否自动把 Zectrix 任务标完成 |
+| MAX_AUTO_COMPLETE | 否 | 3                                | 单轮自动完成的上限，防止误标雪崩 |
 
 示例：
 
@@ -62,10 +65,13 @@ DEVICE_ID=00:00:00:00:00:00
 
 DIDA_TOKEN=your-dida-token
 DIDA_PROJECT_ID=inbox
+# 留空表示读取全部清单；填写后只同步这些清单
+DIDA_PROJECT_IDS=
 
 SYNC_COMPLETED=false
-
+AUTO_COMPLETE_MISSING=false
 ```
+
 
 ## 运行方式
 
@@ -146,7 +152,12 @@ Zectrix 没有可直接保存外部 ID 的字段，所以项目使用 descriptio
 
 ## 已知限制
 
-- DIDA365 项目同步默认使用 DIDA_PROJECT_ID 指定的项目，不会自动选择多个项目。
+- DIDA365 的 `POST /task/filter` 单次最多返回 200 条，历史任务可能不在结果里。程序会把"本轮没拿到、但以前见过"的任务视为不可见并保持原状，不会据此自动标完成。
+- DIDA365 Open API 没有"取消完成"接口（更新任务时也不接受 `status`），所以在 Zectrix 把任务取消勾选无法回传，下一轮会被 DIDA 的已完成状态覆盖回来。
+- Zectrix 的重复规则（`repeatType`）只在创建时生效，创建后无法通过更新接口修改；已有任务改重复规则只能删除重建。
+- Zectrix 没有标签、子任务、提醒字段，这些数据只在 DIDA 侧保留，不会双向同步。
+- 程序的退出码：本轮完整成功为 0；出现写失败、拉取失败或认证失败为 1（便于计划任务告警）。
+
 
 ## 相关文档
 

@@ -1,4 +1,6 @@
 import logging
+import sys
+
 from src.zectrix_sync.config import Config
 from src.zectrix_sync.dida_api import DidaAPI
 from src.zectrix_sync.zectrix_api import ZectrixAPI
@@ -11,6 +13,7 @@ logger = logging.getLogger(__name__)
 
 
 def main():
+    exit_code = 0
     try:
         # 加载配置
         config = Config()
@@ -23,12 +26,18 @@ def main():
         # 初始化同步管理器
         sync_manager = SyncManager(dida_api, zectrix_api, config)
 
-        # 执行初始同步
+        # 执行一次同步
         logger.info("开始执行初始同步...")
-        sync_manager.sync()
-        # logger.info("一次性同步完成，程序退出")
+        if not sync_manager.sync():
+            exit_code = 1
     except Exception as e:
         logger.error(f"同步服务启动失败: {str(e)}")
+        exit_code = 1
+    finally:
+        logging.shutdown()
+
+    # 失败时返回非零退出码，便于计划任务/监控感知
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":

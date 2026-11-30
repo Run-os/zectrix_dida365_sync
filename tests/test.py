@@ -411,7 +411,9 @@ def test_sync_loads_unfinished_dida_tasks_via_status_filter():
 
             def get_tasks(self, status=None):
                 self.calls.append(status)
-                assert status == 0, f"应请求未完成任务 status=0，但实际为: {status}"
+                if status != 0:
+                    # 已完成任务列表为空即可，重点是第一轮必须走 status=0 的过滤接口
+                    return []
                 return [
                     {
                         "id": "dida_1",
@@ -856,6 +858,128 @@ def test_complete_linkage_log_includes_title():
         return False
 
 
+def _use_temp_state_file():
+    """把状态文件重定向到临时路径，避免测试污染 data/sync_state.json"""
+    import os
+    import tempfile
+    import src.zectrix_sync.sync as sync_module
+
+    original = sync_module._SYNC_STATE_FILE
+    handle, path = tempfile.mkstemp(suffix="_sync_state.json")
+    os.close(handle)
+    os.unlink(path)
+    sync_module._SYNC_STATE_FILE = path
+    return original, path
+
+
+def _restore_state_file(original, path):
+    import os
+    import src.zectrix_sync.sync as sync_module
+    sync_module._SYNC_STATE_FILE = original
+    if os.path.exists(path):
+        os.unlink(path)
+
+
+def test_orphan_task_is_not_completed_nor_recreated():
+    """DIDA 侧找不到对应任务时：不误标完成，也不重复新建 DIDA 任务"""
+    original, tmp_path = _use_temp_state_file()
+    try:
+        class FakeConfig:
+            DIDA_PROJECT_ID = "project_1"
+            sync_completed = True
+            auto_complete_missing = False
+
+        class FakeDidaAPI:
+            def get_tasks(self, status=0, project_ids=None):
+                return []
+
+            def complete_task(self, project_id, task_id):
+                return {"success": True}
+
+            def create_task(self, task_data):
+                raise AssertionError("有 DIDA 标记时不应新建任务")
+
+        class FakeZectrixAPI:
+            def __init__(self):
+                self.todos = [{
+                    "id": 1,
+                    "title": "孤儿任务",
+                    "description": "[DIDA365:missing_1]",
+                    "completed": False,
+                    "updateDate": 200
+                }]
+                self.complete_calls = []
+
+            def get_todos(self, status=None):
+                return [dict(todo) for todo in self.todos]
+
+            def complete_todo(self, todo_id):
+                self.complete_calls.append(todo_id)
+                return True
+
+            def update_todo(self, todo_id, todo_data):
+                return todo_data
+
+        zectrix_api = FakeZectrixAPI()
+        sync_manager = SyncManager(FakeDidaAPI(), zectrix_api, FakeConfig())
+        assert sync_manager.sync() is True, "本轮不应被判为失败"
+
+        assert zectrix_api.complete_calls == [], \
+            f"孤儿任务被误标完成: {zectrix_api.complete_calls}"
+        return True
+    finally:
+        _restore_state_file(original, tmp_path)
+
+
+def test_orphan_task_completed_when_explicitly_enabled():
+    """显式开启 AUTO_COMPLETE_MISSING 后，才允许把找不到的任务标完成"""
+    original, tmp_path = _use_temp_state_file()
+    try:
+        class FakeConfig:
+            DIDA_PROJECT_ID = "project_1"
+            sync_completed = True
+            auto_complete_missing = True
+            max_auto_complete = 3
+
+        class FakeDidaAPI:
+            def get_tasks(self, status=0, project_ids=None):
+                return []
+
+            def complete_task(self, project_id, task_id):
+                return {"success": True}
+
+        class FakeZectrixAPI:
+            def __init__(self):
+                self.todos = [{
+                    "id": 1,
+                    "title": "孤儿任务",
+                    "description": "[DIDA365:missing_1]",
+                    "completed": False,
+                    "updateDate": 200
+                }]
+                self.complete_calls = []
+
+            def get_todos(self, status=None):
+                return [dict(todo) for todo in self.todos]
+
+            def complete_todo(self, todo_id):
+                self.complete_calls.append(todo_id)
+                return True
+
+            def update_todo(self, todo_id, todo_data):
+                return todo_data
+
+        zectrix_api = FakeZectrixAPI()
+        sync_manager = SyncManager(FakeDidaAPI(), zectrix_api, FakeConfig())
+        sync_manager.sync()
+
+        assert zectrix_api.complete_calls == [1], \
+            f"开启开关后应联动完成一次，实际: {zectrix_api.complete_calls}"
+        return True
+    finally:
+        _restore_state_file(original, tmp_path)
+
+
 def main():
     """运行所有测试"""
     logger.info("开始测试...")
@@ -893,7 +1017,13 @@ def main():
     # 测试完成态联动日志包含任务标题
     complete_linkage_log_title_test = test_complete_linkage_log_includes_title()
 
-    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test:
+    # 测试 DIDA 侧找不到任务时默认不误标完成、也不重复新建
+    orphan_task_test = test_orphan_task_is_not_completed_nor_recreated()
+
+    # 测试显式开启开关后才允许自动完成孤儿任务
+    orphan_autocomplete_test = test_orphan_task_completed_when_explicitly_enabled()
+
+    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test:
         logger.info("所有测试通过！")
     else:
         logger.error("测试失败！")

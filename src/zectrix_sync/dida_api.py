@@ -1,79 +1,88 @@
-import requests
 import logging
-from .error_handler import retry_on_error, handle_api_error
+
+import requests
+
+from .error_handler import (
+    handle_api_error,
+    handle_write_error,
+    retry_on_error,
+)
 
 logger = logging.getLogger(__name__)
+
+# (连接超时, 读超时)
+_DEFAULT_TIMEOUT = (5, 20)
 
 
 class DidaAPI:
     def __init__(self, token):
         self.base_url = "https://api.dida365.com/open/v1"
-        self.headers = {
+        self.session = requests.Session()
+        self.session.headers.update({
             "Content-Type": "application/json",
             "Authorization": f"Bearer {token}"
-        }
+        })
+
+    def _request(self, method, path, **kwargs):
+        """统一出口：补超时、复用连接、统一抛 HTTPError"""
+        kwargs.setdefault("timeout", _DEFAULT_TIMEOUT)
+        response = self.session.request(
+            method, f"{self.base_url}{path}", **kwargs)
+        response.raise_for_status()
+        if not response.text:
+            return {}
+        return response.json()
 
     @retry_on_error(max_retries=3, retry_interval=1, backoff_factor=2)
     @handle_api_error
     def get_projects(self):
         """获取项目列表"""
-        url = f"{self.base_url}/project"
-        response = requests.get(url, headers=self.headers)
-        response.raise_for_status()
-        return response.json()
+        return self._request("GET", "/project")
 
     @retry_on_error(max_retries=3, retry_interval=1, backoff_factor=2)
     @handle_api_error
     def get_project_tasks(self, project_id):
-        """获取项目任务"""
-        url = f"{self.base_url}/project/{project_id}/data"
-        response = requests.get(url, headers=self.headers)
-        response.raise_for_status()
-        return response.json()
+        """获取项目任务（仅返回该项目下的未完成任务）"""
+        return self._request("GET", f"/project/{project_id}/data")
 
     @retry_on_error(max_retries=3, retry_interval=1, backoff_factor=2)
     @handle_api_error
-    def get_tasks(self, status=0):
-        """按状态过滤任务"""
-        url = f"{self.base_url}/task/filter"
+    def get_tasks(self, status=0, project_ids=None):
+        """按状态过滤任务
+
+        Args:
+            status: 0=未完成, 2=已完成
+            project_ids: 传入则只读取这些清单（filter 接口的 projectIds 参数）；
+                         为 None 时读取账号下全部清单。
+                         注意：单个请求最多返回 200 条。
+        """
         payload = {"status": [status]}
-        response = requests.post(url, json=payload, headers=self.headers)
-        response.raise_for_status()
-        return response.json()
+        if project_ids:
+            payload["projectIds"] = list(project_ids)
+        return self._request("POST", "/task/filter", json=payload)
 
-    @retry_on_error(max_retries=3, retry_interval=1, backoff_factor=2)
-    @handle_api_error
+    @handle_write_error
     def create_task(self, task_data):
-        """创建任务"""
-        url = f"{self.base_url}/task"
-        response = requests.post(url, json=task_data, headers=self.headers)
-        response.raise_for_status()
-        return response.json()
+        """创建任务（非幂等，不重试）"""
+        return self._request("POST", "/task", json=task_data)
 
-    @retry_on_error(max_retries=3, retry_interval=1, backoff_factor=2)
-    @handle_api_error
+    @handle_write_error
     def update_task(self, task_id, task_data):
-        """更新任务"""
-        url = f"{self.base_url}/task/{task_id}"
-        # 确保请求体包含必要的字段
-        if "id" not in task_data:
-            task_data["id"] = task_id
-        if "projectId" not in task_data:
-            # 尝试从任务数据中获取projectId，如果没有则使用默认值
-            pass
-        if "title" not in task_data:
-            # 标题是必填字段，如果没有则不更新
-            logger.warning("更新任务时缺少标题字段")
-        # 使用POST方法而不是PUT方法
-        response = requests.post(url, json=task_data, headers=self.headers)
-        response.raise_for_status()
-        return response.json()
+        """更新任务（非幂等，不重试）
 
-    @retry_on_error(max_retries=3, retry_interval=1, backoff_factor=2)
-    @handle_api_error
+        官方语义为部分更新：只提交传入的字段，未传字段保持不变。
+        id 与 projectId 是必填项。
+        """
+        task_data.setdefault("id", task_id)
+        if not task_data.get("projectId"):
+            logger.error(
+                f"更新任务缺少 projectId，已跳过以免覆盖错误清单，任务ID：{task_id}")
+            return None
+        return self._request("POST", f"/task/{task_id}", json=task_data)
+
+    @handle_write_error
     def complete_task(self, project_id, task_id):
-        """将任务标记为已完成"""
-        url = f"{self.base_url}/project/{project_id}/task/{task_id}/complete"
-        response = requests.post(url, headers=self.headers)
-        response.raise_for_status()
-        return response.json() if response.text else {"success": True}
+        """将任务标记为已完成（服务端幂等，仍不自动重试）"""
+        result = self._request(
+            "POST", f"/project/{project_id}/task/{task_id}/complete")
+        return result if result else {"success": True}

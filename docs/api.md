@@ -12,8 +12,11 @@
 | API_KEY         | 是   | 无                                | Zectrix API Key          |
 | DEVICE_ID       | 是   | 无                                | Zectrix 设备 ID          |
 | DIDA_TOKEN      | 是   | 无                                | DIDA365 Bearer Token     |
-| DIDA_PROJECT_ID | 是   | inbox                             | DIDA365 同步目标项目     |
+| DIDA_PROJECT_ID | 是   | inbox                             | DIDA365 默认项目（新建任务用） |
+| DIDA_PROJECT_IDS | 否  | 空                                | 只读取这些清单，逗号分隔；留空=全部 |
 | SYNC_COMPLETED  | 否   | false                             | 是否同步已完成任务       |
+| AUTO_COMPLETE_MISSING | 否 | false                        | DIDA 侧找不到对应任务时是否自动标完成 |
+| MAX_AUTO_COMPLETE | 否 | 3                                | 单轮自动完成上限         |
 | SYNC_INTERVAL   | 否   | 300                               | 同步间隔时间（秒）       |
 | SYNC_DIRECTION  | 否   | bidirectional                     | 同步方向（暂未实际使用） |
 
@@ -22,8 +25,8 @@
 1. 加载 config/.env。
 2. 创建 DidaAPI 和 ZectrixAPI 客户端。
 3. 执行一次双向同步。
-4. 将上次同步完成时间写入 data/sync_state.json。
-5. 完成后退出，不再启动后台定时任务。
+4. 仅当本轮无失败时，将上次同步完成时间与已见过的 DIDA 任务 ID 写入 data/sync_state.json。
+5. 完成后退出，不再启动后台定时任务；退出码 0=成功，1=有失败或中止。
 
 ## 2. DIDA365 API
 
@@ -412,7 +415,10 @@ Zectrix 任务通过 description 中的 DIDA ID 标记与 DIDA365 任务建立�
 1. **DIDA 已完成，Zectrix 未完成**：调用 Zectrix complete_todo 接口，将 Zectrix 任务标记为完成。
 2. **重复任务处理**：若 Zectrix 已完成，且对应 DIDA 任务有 repeatFlag（重复任务），则调用 Zectrix delete_todo 接口删除该旧周期任务，等待 DIDA 侧生成新周期后重新同步到 Zectrix。
 3. **Zectrix 已完成，DIDA 未完成**：调用 DIDA complete_task 接口，将 DIDA 任务标记为完成，并更新内存中的 dida_task.status=2。
-4. **DIDA 任务不存在**：若 Zectrix 带 DIDA 标记但 DIDA 任务列表中找不到对应任务（视为 DIDA 已删除/归档），调用 Zectrix complete_todo 接口将该待办标记完成。
+4. **DIDA 任务找不到**：若 Zectrix 带 DIDA 标记但 DIDA 任务列表中找不到对应任务，不再直接标记完成。
+   - 若该 ID 在 `seen_dida_ids`（历史见过）里，视为「超出 200 条上限或被归档」，只记日志、保持原状；
+   - 若从未见过且 `AUTO_COMPLETE_MISSING=false`（默认），只记 warning，不改状态；
+   - 只有显式开启 `AUTO_COMPLETE_MISSING=true` 才会调用 Zectrix `complete_todo`，并受 `MAX_AUTO_COMPLETE` 限制。
 
 ### 5.4 DIDA365 -> Zectrix 更新判定
 
@@ -437,7 +443,8 @@ Zectrix 任务通过 description 中的 DIDA ID 标记与 DIDA365 任务建立�
 5. 上次同步保护：若 zectrix.updateDate <= last_sync_completion_time，跳过，避免上一轮写回触发反向覆盖。
 6. 时间戳比较：仅当 zectrix.updateDate > dida.modifiedTime 时，执行 update_task；否则记录"DIDA365 较新，跳过更新"。
 7. 更新前补齐必要字段：确保 id、projectId、title 存在。
-8. 若 dida_id 不存在或未命中 dida_task_map，则执行 create_task，并强制写入 DIDA_PROJECT_ID。
+8. 若 `dida_id` 不存在（Zectrix 侧新建任务），执行 create_task，并强制写入 DIDA_PROJECT_ID；
+   若 `dida_id` 存在但本轮没拿到对应 DIDA 任务，**一律跳过、绝不新建**，避免 200 条上限造成重复任务。
 
 ### 5.6 新建后的关联回写
 
@@ -449,25 +456,33 @@ Zectrix 任务通过 description 中的 DIDA ID 标记与 DIDA365 任务建立�
 
 ### 5.7 同步状态落盘
 
-每轮 sync 完成后会写入 data/sync_state.json：
+每轮 sync 完成后会写入 data/sync_state.json（仅在本轮无失败时写入）：
 
 - 字段：last_sync_completion_time（UTC Unix 时间戳）。
 - 作用：为下一轮 Zectrix -> DIDA365 反向更新提供"上次同步写入屏障"。
+- 字段：seen_dida_ids（历史见过的 DIDA 任务 ID）。
+- 作用：区分"任务被删除"与"任务超出 filter 的 200 条上限"，避免误标完成。
 
 ## 6. 错误处理与重试
 
-所有 API 方法都套用了两层装饰器：
+读接口与写接口使用不同的装饰器组合：
 
-- retry_on_error: 负责重试。
-- handle_api_error: 负责分类处理 HTTP 错误。
+- 读接口（获取列表/项目）：`retry_on_error` + `handle_api_error`，失败可重试。
+- 写接口（创建/更新/完成/删除）：只用 `handle_write_error`，**不重试**。
 
 当前策略：
 
 | 错误类型             | 行为                                  |
 |----------------------|---------------------------------------|
-| 网络或其他可重试异常 | 最多重试 3 次，间隔按 1s、2s、4s 递增 |
-| 4xx HTTP 错误        | 记录错误并返回 None                   |
-| 5xx HTTP 错误        | 抛出异常，交给重试逻辑                |
+| 网络异常 / 5xx（读） | 最多重试 3 次，间隔按 1s、2s、4s 递增 |
+| 网络异常 / 5xx（写） | 直接返回 None 并计失败，不重试（避免重复创建与状态翻转） |
+| 401                  | 抛 AuthError，中止本轮且不推进同步屏障 |
+| 其他 4xx（读）       | 记录错误并返回 None                   |
+
+同步层的失败处理：
+
+- 拉取未完成/已完成任务失败、拉取 Zectrix 列表失败 → 中止本轮，不写状态文件。
+- 任一写操作失败 → 本轮视为不完整，不推进屏障，退出码 1。
 
 ## 7. 同步状态文件
 
@@ -475,7 +490,11 @@ Zectrix 任务通过 description 中的 DIDA ID 标记与 DIDA365 任务建立�
 
 ```json
 {
-  "last_sync_completion_time": 1712999999
+  "version": 2,
+  "last_sync_completion_time": 1712999999,
+  "seen_dida_ids": {
+    "66f0c1a2b3d4e5f60718293a": "67ea77d1eba6f600000003ee"
+  }
 }
 ```
 
