@@ -306,9 +306,14 @@ class SyncManager:
         filter 接口最多返回 200 条，任务"找不到"不等于"被删除"，
         所以默认只记录、不改状态，避免误标完成。
         """
-        self.stats.orphan += 1
         title = zectrix_todo.get("title")
         zectrix_todo_id = zectrix_todo.get("id")
+
+        # 已经是完成态的任务没有可联动的东西，静默跳过，避免每轮刷警告
+        if zectrix_todo.get("completed"):
+            return
+
+        self.stats.orphan += 1
 
         if dida_id in self.seen_dida_ids:
             self._log_task_info(
