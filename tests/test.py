@@ -1347,6 +1347,46 @@ def test_v2_bootstrap_aligns_to_dida():
         _restore_state_file(original, tmp_path)
 
 
+def test_v2_baseline_due_survives_json_round_trip():
+    """基线里的 due 从 JSON 读回是数组，不能被误判成"两端都改了"
+
+    这个用例专门覆盖「只有 DIDA 改了日期」：若基线 due 没还原成元组，
+    Zectrix 会被误判成也改过，进而产生假冲突并跳过应有的拉取。
+    """
+    original, tmp_path = _use_temp_state_file()
+    try:
+        _write_state(tmp_path, {
+            "version": 3,
+            "seen_dida_ids": {"d1": "project_1"},
+            "links": {"d1": {"zectrix_id": "z1", "baseline": {
+                "title": "有日期的任务", "content": "",
+                "due": ["2026-03-20", "09:00"],
+                "priority": 0, "completed": False}}},
+        })
+
+        dida_api, zectrix_api = _make_v2_fakes(
+            [{"id": "d1", "projectId": "project_1",
+              "title": "有日期的任务", "content": "", "status": 0,
+              "priority": 0, "kind": "TEXT",
+              "dueDate": "2026-03-21T01:00:00+0000", "isAllDay": False}],
+            [{"id": "z1", "title": "有日期的任务",
+              "description": "[DIDA365:d1]", "completed": False,
+              "priority": 0, "dueDate": "2026-03-20", "dueTime": "09:00"}],
+        )
+
+        sync_manager = SyncManager(dida_api, zectrix_api, V2Config())
+        assert sync_manager.sync() is True
+
+        assert sync_manager.stats.conflicts == 0, \
+            f"基线日期未正确还原，产生假冲突: {sync_manager.stats.conflicts}"
+        assert any(p.get("dueDate") == "2026-03-21"
+                   for _, p in zectrix_api.updated_payloads), \
+            f"未把 DIDA 的新日期推到 Zectrix: {zectrix_api.updated_payloads}"
+        return True
+    finally:
+        _restore_state_file(original, tmp_path)
+
+
 def main():
     """运行所有测试"""
     logger.info("开始测试...")
@@ -1408,8 +1448,9 @@ def main():
     v2_dry_run_test = test_v2_dry_run_writes_nothing()
     v2_conflict_test = test_v2_conflict_prefers_dida()
     v2_bootstrap_test = test_v2_bootstrap_aligns_to_dida()
+    v2_due_baseline_test = test_v2_baseline_due_survives_json_round_trip()
 
-    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test and all_day_test and timed_task_test and repeat_rule_test and tie_break_test and merge_test and v2_pull_test and v2_dry_run_test and v2_conflict_test and v2_bootstrap_test:
+    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test and all_day_test and timed_task_test and repeat_rule_test and tie_break_test and merge_test and v2_pull_test and v2_dry_run_test and v2_conflict_test and v2_bootstrap_test and v2_due_baseline_test:
         logger.info("所有测试通过！")
     else:
         logger.error("测试失败！")

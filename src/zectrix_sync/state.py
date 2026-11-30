@@ -60,7 +60,23 @@ class SyncState:
     # 关联与基线
     # ------------------------------------------------------------------
     def get_link(self, dida_id):
-        return self.links.get(dida_id)
+        """取关联；baseline 里的 due 从 JSON 数组还原成元组
+
+        状态文件是 JSON，元组会被写成数组。若不还原，读回来是 list，
+        与内存快照的 tuple 比较永远不相等，会导致每轮都误判"有改动"。
+        """
+        link = self.links.get(dida_id)
+        if not link:
+            return None
+
+        baseline = link.get("baseline") or {}
+        due = baseline.get("due")
+        if isinstance(due, list):
+            baseline = dict(baseline)
+            baseline["due"] = tuple(due)
+            link = dict(link)
+            link["baseline"] = baseline
+        return link
 
     def set_link(self, dida_id, zectrix_id, baseline, extra=None):
         link = {
