@@ -1,12 +1,10 @@
-"""v2 同步引擎：基线三路合并
+"""同步引擎：基线三路合并（当前唯一引擎）
 
-与 v1 的差别：
-- 不再靠「时间戳谁更新」猜方向，而是比对「本端现状 vs 基线快照」判断谁改了什么；
+核心思路：
+- 不靠「时间戳谁更新」猜方向，而是比对「本端现状 vs 基线快照」判断谁改了什么；
 - 两端都改的字段按偏好裁决并记冲突，不再互相覆盖；
 - 关联关系写进状态文件（links），description 里的 [DIDA365:xxx] 仅作冗余；
 - 支持 dry-run：只打印将要执行的动作，不写任何远端数据。
-
-由 SYNC_ENGINE=v2 启用，默认仍是 v1。
 """
 
 import logging
@@ -224,43 +222,75 @@ class SyncV2:
     # ------------------------------------------------------------------
     # 一对一合并
     # ------------------------------------------------------------------
+    def _should_drop_repeating_cycle(self, task, zectrix):
+        """重复任务的 Zectrix 旧周期该不该删
+
+        开启 MAP_REPEAT_TO_ZECTRIX 后设备端会自己滚周期，再删就会产生重复任务。
+        """
+        if getattr(self.config, "map_repeat_to_zectrix", False):
+            return False
+        return zectrix["completed"] and self._is_recurring(task)
+
+    def _drop_repeating_cycle(self, dida_id, todo, title):
+        self._info(title, "删除 Zectrix 旧周期（重复任务已完成）")
+        if self._write(
+                f"删除 Zectrix 待办 {todo.get('id')}",
+                lambda: self.zectrix_api.delete_todo(todo.get("id"))):
+            self.state.drop_link(dida_id)
+            self.stats.deleted_zectrix += 1
+        else:
+            self.stats.failed += 1
+
+    def _bootstrap_pair(self, dida_id, todo, title, dida, zectrix):
+        """首次见到某一对（还没有基线）时的对齐：以 DIDA365 为准，只单向拉取"""
+        changed = False
+
+        if dida != zectrix:
+            self._info(title, "首次建基线，以 DIDA365 为准对齐")
+            if not self._apply_to_zectrix(todo, dida, dida_id):
+                self.stats.failed += 1
+                return
+            self.stats.updated_zectrix += 1
+            changed = True
+
+        # 完成态不在合并字段里，bootstrap 时同样要对齐，否则滴答已完成的任务
+        # 在设备上会一直显示未完成。
+        if dida["completed"] and not zectrix["completed"]:
+            self._info(title, "完成联动：标记 Zectrix 完成")
+            if not self._set_zectrix_completed(todo, True):
+                self.stats.failed += 1
+                return
+            self.stats.completed_linked += 1
+            changed = True
+
+        # 反向（设备已完成、滴答未完成）留到下一轮由三路合并判定为「Zectrix 改动」
+        # 再回写，避免升级瞬间产生一串非预期写入。
+        self.state.set_link(dida_id, todo.get("id"), dida)
+        if not changed:
+            self.stats.skipped += 1
+
     def _sync_pair(self, dida_id, task, todo):
         title = task.get("title")
         dida = dida_snapshot(task)
         zectrix = zectrix_snapshot(todo)
         link = self.state.get_link(dida_id)
 
+        # 重复任务：Zectrix 侧已完成时删除旧周期，等 DIDA 滚到下一周期后再重建。
+        # 这一步不依赖基线，首次见到这一对时同样要执行，否则旧周期会一直留着。
+        if self._should_drop_repeating_cycle(task, zectrix):
+            self._drop_repeating_cycle(dida_id, todo, title)
+            return
+
         if not link:
-            # 首次见到这一对（升级或历史遗留的 marker）：以 DIDA 为准建立基线，
+            # 首次见到这一对（升级或历史遗留 marker）：以 DIDA 为准建立基线，
             # 不做双向回推，避免升级瞬间把两边都改一遍。
-            if dida != zectrix:
-                self._info(title, "首次建基线，以 DIDA365 为准对齐")
-                if not self._apply_to_zectrix(todo, dida, dida_id):
-                    self.stats.failed += 1
-                    return
-                self.stats.updated_zectrix += 1
-            self.state.set_link(dida_id, todo.get("id"), dida)
-            self.stats.skipped += 1
+            self._bootstrap_pair(dida_id, todo, title, dida, zectrix)
             return
 
         if dida == zectrix:
             # 两端已一致：刷新基线即可
             self.state.set_link(dida_id, todo.get("id"), dida)
             self.stats.skipped += 1
-            return
-
-        # 重复任务：Zectrix 侧已完成时删除旧周期，等 DIDA 滚到下一周期后再重建
-        # （与 v1 策略一致；开启重复规则映射后由设备端自己滚周期，不能再删）
-        if (zectrix["completed"] and self._is_recurring(task)
-                and not getattr(self.config, "map_repeat_to_zectrix", False)):
-            self._info(title, "删除 Zectrix 旧周期（重复任务已完成）")
-            if self._write(
-                    f"删除 Zectrix 待办 {todo.get('id')}",
-                    lambda: self.zectrix_api.delete_todo(todo.get("id"))):
-                self.state.drop_link(dida_id)
-                self.stats.deleted_zectrix += 1
-            else:
-                self.stats.failed += 1
             return
 
         baseline = link.get("baseline") or {}

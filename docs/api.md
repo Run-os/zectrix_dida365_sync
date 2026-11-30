@@ -18,9 +18,9 @@
 | AUTO_COMPLETE_MISSING | 否 | false                        | DIDA 侧找不到对应任务时是否自动标完成 |
 | MAX_AUTO_COMPLETE | 否 | 3                                | 单轮自动完成上限         |
 | MAP_REPEAT_TO_ZECTRIX | 否 | false                       | 是否把 repeatFlag 映射成 Zectrix 重复字段 |
-| SYNC_ENGINE     | 否   | v1                                | 同步引擎：v1=时间戳竞争，v2=基线三路合并 |
-| DRY_RUN         | 否   | false                             | 仅 v2：只打印动作，不写远端、不落盘 |
-| CONFLICT_PREFER | 否   | dida                              | 仅 v2：两端同改同一字段时的裁决方向 |
+| SYNC_ENGINE     | 否   | （已废弃）                        | v1 引擎已删除，读到非 v2 的值会告警并忽略 |
+| DRY_RUN         | 否   | false                             | 只打印动作，不写远端、不落盘   |
+| CONFLICT_PREFER | 否   | dida                              | 两端同改同一字段时的裁决方向   |
 | SYNC_INTERVAL   | 否   | 300                               | 同步间隔时间（秒）       |
 | SYNC_DIRECTION  | 否   | bidirectional                     | 同步方向（暂未实际使用） |
 
@@ -371,19 +371,21 @@ Content-Type: application/json
 
 这部分逻辑由 mapper.py 中的 _parse_dida_datetime、dida_to_zectrix 和 zectrix_to_dida 实现。
 
-### 4.4 指纹比较口径（用于跳过无变化同步）
+### 4.4 快照口径（三路合并的比较单位）
 
-当前同步层新增了统一字段指纹比较，比较字段为：title、content、dueDate、status。
+每个任务在两端各归一成一个快照，参与比较的字段是 `title` / `content` / `due` / `priority`，完成态 `completed` 单独处理：
 
-比较规则：
+```python
+{"title": str, "content": str, "due": (date, time) | None,
+ "priority": int, "completed": bool}
+```
 
-1. 文本归一化：None 转空字符串，且去除首尾空白。
-2. dueDate 归一化：统一比较 (dueDate, dueTime) 二元组。
-3. DIDA 侧 dueDate 先通过 dida_to_zectrix 映射后再参与比较，避免时区与格式差异导致误判。
-4. content 比较时，Zectrix 会先移除 [DIDA365:xxx] 标记再比较。
-5. status 统一成 DIDA 语义（0 未完成 / 2 完成）后比较。
+归一规则：
 
-结论：若两端指纹一致，则即使时间戳满足“可更新”，也会直接跳过该任务更新。
+1. 文本去掉首尾空白，`None` 视作空字符串。
+2. `due` 统一成 `(dueDate, dueTime)` 二元组，空日期为 `None`；DIDA 侧先经 `dida_to_zectrix` 映射，避免时区与格式差异导致误判。
+3. Zectrix 的 `content` 先移除 `[DIDA365:xxx]` 标记再比较（标记只用于冗余关联，不参与内容判定）。
+4. 快照与状态文件里的 `baseline` 逐字段对比：谁偏离基线谁就是改动方，见「6. 同步引擎」。
 
 ### 4.5 重复规则映射（`MAP_REPEAT_TO_ZECTRIX`）
 
@@ -404,97 +406,73 @@ DIDA 用 `repeatFlag`（RFC 5545 RRULE），Zectrix 用 `repeatType` + `repeatWe
 
 ## 5. 同步行为
 
-### 5.1 同步顺序
+### 5.1 每轮流程
 
-当前 SyncManager 的实际顺序是：
-
-1. 读取 DIDA365 未完成任务（status=0）。
-2. 读取 DIDA365 已完成任务（status=2）。
-3. 合并未完成和已完成任务，构建 dida_task_map 和 syncable_dida_tasks（过滤 kind）。
-4. 读取 Zectrix 当前设备待办（默认拉取 status=0 和 status=1 后合并去重）。
-5. 先做完成态联动（含重复任务旧周期删除）。
-6. 再执行 DIDA365 -> Zectrix 的创建/更新。
-7. 最后执行 Zectrix -> DIDA365 的创建/更新。
-
-其中第 6、7 步都受"字段指纹比较 + 时间戳判定"双重约束。
+1. 拉取 DIDA365 未完成（status=0）与已完成（status=2）任务。**任一拉取失败即中止本轮**，不降级为空列表。
+2. 拉取 Zectrix 设备待办。
+3. 按 description 中的 `[DIDA365:xxx]` 建立 dida_id → todo 映射，其余进「无标记」列表。
+4. ① DIDA 侧：`kind` 非 TEXT/CHECKLIST 的按类型汇总跳过；有配对的走三路合并；无配对的（且允许同步已完成）新建到 Zectrix。
+5. ② Zectrix 侧：有标记但本轮没拿到 DIDA 任务的（孤儿）单独处理，见 5.5。
+6. 无标记的 Zectrix 待办新建到 DIDA365。
+7. 本轮无失败才落盘状态文件，失败则不推进（下一轮重试）。
 
 ### 5.2 去重与关联
 
-Zectrix 任务通过 description 中的 DIDA ID 标记与 DIDA365 任务建立一一对应关系。
+关联有两份，各司其职：
 
-同步时会先从 Zectrix description 中解析 [DIDA365:xxx]，再建立映射表，避免重复创建。
+- **`links`（状态文件，主）**：`dida_id → {zectrix_id, baseline}`。方向判定完全依赖它。
+- **description 里的 `[DIDA365:xxx]`（冗余）**：用于首次建立关联、以及状态文件丢失后重建。
 
-关联构建细节：
+因此：有标记但本轮没拿到对应 DIDA 任务时**绝不新建**（避免 200 条上限造成重复任务）；无标记的 Zectrix 待办一律视为「设备侧新建」，推到 DIDA。
 
-1. zectrix_todo_map：键为 dida_id，值为 Zectrix todo（通过 description 解析得到）。
-2. dida_task_map：键为 dida_task.id，值为 DIDA task。
-3. 仅带有效 DIDA 标记的 Zectrix todo 会进入映射表；无标记 todo 在反向同步中默认走“可能新建 DIDA”。
-4. DIDA365 的 projectId 不参与读取阶段，只在新建 DIDA 任务时写入请求体。
-5. 仅同步 kind 为 TEXT 和 CHECKLIST 的 DIDA 任务；kind 为 NOTE 的任务会在双向同步中跳过。
+### 5.3 一对一合并
 
-### 5.3 完成状态处理
+每对任务按三路合并判定（见「6. 同步引擎」的决策表）。特殊分支：
 
-完成态联动发生在常规双向更新之前，遍历所有 Zectrix 待办，对带有 DIDA 标记的任务执行以下规则：
+- **没有基线（首次见到这一对）**：以 DIDA365 为准对齐一次，不双向回推。对齐同时处理两件不在合并字段里的事——滴答已完成则设备补标完成；重复任务且设备已完成则删掉设备侧旧周期。反向（设备已完成、滴答未完成）留到下一轮由合并判定。
+- **两端快照完全一致**：只刷新基线。
 
-1. **DIDA 已完成，Zectrix 未完成**：调用 Zectrix complete_todo 接口，将 Zectrix 任务标记为完成。
-2. **重复任务处理**：若 Zectrix 已完成，且对应 DIDA 任务有 repeatFlag（重复任务），则调用 Zectrix delete_todo 接口删除该旧周期任务，等待 DIDA 侧生成新周期后重新同步到 Zectrix。
-3. **Zectrix 已完成，DIDA 未完成**：调用 DIDA complete_task 接口，将 DIDA 任务标记为完成，并更新内存中的 dida_task.status=2。
-4. **DIDA 任务找不到**：若 Zectrix 带 DIDA 标记但 DIDA 任务列表中找不到对应任务，不再直接标记完成。
-   - 若该 ID 在 `seen_dida_ids`（历史见过）里，视为「超出 200 条上限或被归档」，只记日志、保持原状；
-   - 若从未见过且 `AUTO_COMPLETE_MISSING=false`（默认），只记 warning，不改状态；
-   - 只有显式开启 `AUTO_COMPLETE_MISSING=true` 才会调用 Zectrix `complete_todo`，并受 `MAX_AUTO_COMPLETE` 限制。
+### 5.4 完成状态
 
-### 5.4 DIDA365 -> Zectrix 更新判定
+- 目标是「完成」而设备未完成 → 调 Zectrix `complete_todo`（独立接口，不是靠 update 写 `completed`）。
+- 目标是「完成」而滴答未完成 → 调 DIDA `complete_task`。
+- 目标是「未完成」而滴答已完成 → DIDA 无 uncomplete 接口，记一次 warning 并在本地收敛，不会每轮重试。
 
-遍历 syncable_dida_tasks（仅 TEXT 和 CHECKLIST 类型），对每个 DIDA 任务按如下顺序判定：
+### 5.5 孤儿任务（有标记但 DIDA 侧找不到）
 
-1. 配置过滤：当 sync_completed=false 且 DIDA status=2，直接跳过。
-2. 字段指纹比较：若 title/content/dueDate/status 四字段一致，直接跳过。
-3. 时间戳比较：仅当 dida.modifiedTime > zectrix.updateDate 时，执行 update_todo。
-4. 状态切换：update_todo 成功后，若 existing_completed 与 new_completed 不一致，再调用 complete_todo 切换完成态。
-5. 若未关联到 Zectrix todo（dida_id 不在 zectrix_todo_map 中），则执行 create_todo。
+按顺序判定：
 
-注意：状态切换是独立 API（/todos/{todoId}/complete），不是依赖 update_todo 直接写 completed。
+1. 已在该状态文件 `seen_dida_ids` 里 → 视为「超出 200 条上限或被归档」，保持原状。
+2. `AUTO_COMPLETE_MISSING=false`（默认）→ 只记 warning，不改状态。
+3. `AUTO_COMPLETE_MISSING=true` → 才调 Zectrix `complete_todo`，并受 `MAX_AUTO_COMPLETE` 单轮上限约束。
 
-### 5.5 Zectrix -> DIDA365 更新判定
+### 5.6 重复任务
 
-遍历所有 Zectrix 待办（跳过已被删除的重复任务旧周期），对每个待办按如下顺序判定：
+DIDA 有 `repeatFlag` 且 Zectrix 侧已完成 → 删除 Zectrix 旧周期任务，等 DIDA 滚到下一周期后重新同步。
 
-1. 配置过滤：当 sync_completed=false 且 Zectrix completed=true，直接跳过。
-2. 已删除任务跳过：若该待办的 id 在 deleted_repeating_zectrix_todo_ids 集合中，直接跳过。
-3. 字段指纹比较：若 title/content/dueDate/status 四字段一致，直接跳过。
-4. 非同步类型检查：若对应的 DIDA 任务 kind 不在 {TEXT, CHECKLIST} 中，直接跳过。
-5. 上次同步保护：若 zectrix.updateDate <= last_sync_completion_time，跳过，避免上一轮写回触发反向覆盖。
-6. 时间戳比较：仅当 zectrix.updateDate > dida.modifiedTime 时，执行 update_task；相等时以 DIDA 为准（避免同秒死锁）。
-7. 更新前补齐必要字段：确保 id、projectId、title 存在。
-8. 若 Zectrix 侧清空了日期（payload 无 dueDate）而原 DIDA 任务有 dueDate，显式传 `dueDate=null`、`startDate=null`、`isAllDay=false` 清空，否则部分更新会保留旧日期。
-9. 若 `dida_id` 不存在（Zectrix 侧新建任务），执行 create_task，并强制写入 DIDA_PROJECT_ID；有新有效重复规则时同时带 repeatFlag；
-   若 `dida_id` 存在但本轮没拿到对应 DIDA 任务，**一律跳过、绝不新建**，避免 200 条上限造成重复任务。
+开启 `MAP_REPEAT_TO_ZECTRIX` 后改为让设备端自己滚周期，此时**不再删除**（否则两端各滚一套会重复）。
 
-### 5.6 新建后的关联回写
+### 5.7 新建后的关联回写
 
-当 Zectrix -> DIDA365 发生新建并成功返回 DIDA 任务 ID 后：
+- Zectrix → DIDA 新建成功：把 description 规范化为「纯描述 + `[DIDA365:new_id]`」回写 Zectrix，同时写入 `links`。
+- DIDA → Zectrix 新建成功：直接把 `links` 记上（设备侧不需要额外标记）。
 
-1. 会将 Zectrix description 规范化为“纯描述 + [DIDA365:new_id]”。
-2. 调用 update_todo 回写该 description。
-3. 成功后立即更新内存中的 zectrix_todo_map，避免同轮或下轮重复创建。
+### 5.8 状态落盘
 
-### 5.7 同步状态落盘
+仅在本轮无失败时写入 `data/sync_state.json`：
 
-每轮 sync 完成后会写入 data/sync_state.json（仅在本轮无失败时写入）：
+- `links`：每条关联的最后一致快照（baseline），方向判定的唯一依据。
+- `seen_dida_ids`：历史见过的 DIDA 任务 ID，用于区分「被删除」与「被挤出 200 条上限」。
+- `last_sync_completion_time`：最近一次成功同步的时间戳，仅作排查用。
+- `version`：状态文件格式版本（当前 3）。
 
-- 字段：last_sync_completion_time（UTC Unix 时间戳）。
-- 作用：为下一轮 Zectrix -> DIDA365 反向更新提供"上次同步写入屏障"。
-- 字段：seen_dida_ids（历史见过的 DIDA 任务 ID）。
-- 作用：区分"任务被删除"与"任务超出 filter 的 200 条上限"，避免误标完成。
+## 6. 同步引擎：基线三路合并
 
-## 6. v2 引擎：基线三路合并
+当前唯一引擎。历史版本里的 v1（时间戳竞争 + 字段指纹）已删除，`SYNC_ENGINE` 不再有开关作用（留了 `v1` 会在启动时告警提示删掉这行配置）。
 
-`SYNC_ENGINE=v2` 时启用，默认仍是 v1。
+### 6.1 为什么这么判定
 
-### 6.1 为什么改
-
-v1 靠「谁的时间戳更新」判断方向，两个问题：依赖两端时钟与秒级精度；两端同时改时后写的一方直接覆盖另一方。v2 改成比对基线：
+靠「谁的时间戳更新」判断方向有两个问题：依赖两端时钟与秒级精度；两端同时改时后写的一方直接覆盖另一方。现在改成比对基线：
 
 ```
 baseline = 上次同步成功时两端一致的内容快照
@@ -515,14 +493,15 @@ zectrix_changed = 当前 Zectrix 快照 != baseline
 
 ### 6.3 首次运行与 dry-run
 
-- 状态文件里没有 `links` 时，v2 会**以 DIDA365 为准对齐一次**并写入基线，日志会打印「首次建立基线」。之后才进入双向合并，避免升级瞬间把两边各改一遍。
-- `DRY_RUN=true` 只打印 `[DRY-RUN] 跳过写入：…`，不调用任何写接口，也不更新状态文件。
+- 状态文件里没有 `links` 时，会**以 DIDA365 为准对齐一次**并写入基线，日志打印「首次建基线，以 DIDA365 为准对齐」。之后才进入双向合并，避免升级瞬间把两边各改一遍。
+- 首次对齐时同样处理两件不在合并字段里的事：滴答已完成 → 设备补标完成；重复任务且设备已完成 → 删除设备侧旧周期。反向（设备已完成、滴答未完成）留给下一轮由合并判定为「Zectrix 改动」再回写。
+- `DRY_RUN=true` 只打印 `[DRY-RUN] 跳过写入：…`，不调用任何写接口，也不更新状态文件；统计行会显示「拟变更 N 项（DRY-RUN 未写入）」。
 - 任一条任务的写操作失败 → 该任务不更新基线，本轮不计成功，下轮重试；整体失败会导致进程退出码为 1。
 
-### 6.4 与 v1 的行为差异
+### 6.4 设计取舍
 
-- 不再使用 `last_sync_completion_time` 作为反向同步屏障（基线本身就能识别"上轮写回"）。
-- 重复任务：Zectrix 已完成且 DIDA 有 `repeatFlag` 时仍删除 Zectrix 旧周期（与 v1 一致）；开启 `MAP_REPEAT_TO_ZECTRIX` 后改由设备端自己滚周期，此时不删。
+- `last_sync_completion_time` 不再作为反向同步屏障（基线本身就能识别"上轮写回"），只在状态文件里留作最近一次成功同步的时间戳。
+- 重复任务：Zectrix 已完成且 DIDA 有 `repeatFlag` 时删除 Zectrix 旧周期；开启 `MAP_REPEAT_TO_ZECTRIX` 后改由设备端自己滚周期，此时不删。
 - 新建任务后立即写入 `links`，同一轮内不会重复创建。
 
 ## 7. 错误处理与重试
@@ -572,21 +551,20 @@ zectrix_changed = 当前 Zectrix 快照 != baseline
 }
 ```
 
-⚠️ `links` 只在 v2 引擎下维护。**v1 的 `_save_state` 会把状态文件重写成 v2 格式（只保留 `last_sync_completion_time` 与 `seen_dida_ids`），`links` 会被丢弃**；下次切回 v2 时会重新「以 DIDA 为准对齐一次」再建基线。
-
-这是有意为之：让 v1 保留一份过期的基线更糟——v1 改了任务却不更新 baseline，v2 回来会看到「两端都偏离基线」从而误判冲突并跳过本该做的写入。所以**同一份状态文件不要混跑两个引擎**，切换时以最后一次运行的引擎为准。
+`links` 是唯一的方向判定依据，**不要手工编辑**。删掉某条 link 等于让该任务重新「首次建基线」（以 DIDA 为准对齐一次）；整个文件删掉则会触发全量重建基线。
 
 用途：
 
-- `last_sync_completion_time`：记录最近一次完整同步结束的 UTC Unix 时间戳（v1 作为反向同步屏障；v2 改用 links 基线）。
-- 在 Zectrix -> DIDA365 反向更新前，若 zectrix.updateDate <= last_sync_completion_time，则跳过更新，减少“上一轮同步写回触发下一轮反向覆盖”的风险（仅 v1）。
+- `last_sync_completion_time`：最近一次完整同步结束的 UTC Unix 时间戳，仅作展示/排查，不参与方向判定。
+- `links`：每条关联的最后一致快照（baseline），用于三路合并。
+- `seen_dida_ids`：历史见过的 DIDA 任务 ID，用于区分「任务被删除」与「被挤出 200 条上限」。
 
 ## 9. 调试提示
 
 - 如果配置加载失败，优先检查 DIDA_TOKEN、API_KEY、DEVICE_ID 是否存在。
-- 如果 Zectrix 任务没有和 DIDA 任务对应，先确认 description 中是否带有 [DIDA365:任务ID]。
+- 如果 Zectrix 任务没有和 DIDA 任务对应，先确认 description 中是否带有 [DIDA365:任务ID]，或状态文件 `links` 里是否有这条关联。
 - 如果时间看起来偏移，优先检查是否按 Asia/Shanghai 处理。
 - 如果只看到部分待办，确认 Zectrix 的 status=0 和 status=1 是否都已拉取。
 - 如果重复任务未正确同步，检查 DIDA 任务的 repeatFlag 字段是否非空，以及旧周期 Zectrix 任务是否已被删除。
-- 如果 Zectrix → DIDA 方向始终不更新，检查 data/sync_state.json 中的 last_sync_completion_time 是否过大，导致"上次同步保护"一直生效。
-- 日志中"核心字段未变化，跳过"表示指纹比较通过，任务内容无实际变更。
+- 日志里同一条任务每轮都在「首次建基线」，说明状态文件没写成功（检查 `data/` 目录权限与磁盘空间）。
+- 日志里出现「两端都改了X，已按 dida 裁决」表示真冲突，附带的「冲突明细」会打印两端取值。

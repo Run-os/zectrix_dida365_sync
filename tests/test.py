@@ -784,81 +784,45 @@ def test_task_log_visual_alignment():
 
 
 def test_complete_linkage_log_includes_title():
-    """测试完成态联动日志包含任务标题"""
+    """Zectrix 勾选完成后回写 DIDA，日志要带任务标题"""
+    original, tmp_path = _use_temp_state_file()
     try:
-        class FakeConfig:
-            DIDA_PROJECT_ID = "project_1"
-            sync_completed = True
+        _write_state(tmp_path, {
+            "version": 3,
+            "seen_dida_ids": {"dida_1": "project_1"},
+            "links": {"dida_1": {"zectrix_id": "z1", "baseline": {
+                "title": "联动测试任务", "content": "", "due": None,
+                "priority": 0, "completed": False}}},
+        })
 
-        class FakeDidaAPI:
-            def __init__(self):
-                self.tasks = [{
-                    "id": "dida_1",
-                    "projectId": "project_1",
-                    "title": "联动测试任务",
-                    "content": "",
-                    "status": 0,
-                    "priority": 0,
-                    "kind": "TEXT",
-                    "modifiedTime": "2024-01-15T10:00:00.000Z"
-                }]
-
-            def get_tasks(self, status=0):
-                return list(self.tasks)
-
-            def complete_task(self, project_id, task_id):
-                return {"success": True}
-
-            def update_task(self, task_id, task_data):
-                return task_data
-
-            def create_task(self, task_data):
-                return task_data
-
-        class FakeZectrixAPI:
-            def __init__(self):
-                self.todos = [{
-                    "id": "z1",
-                    "title": "联动测试任务",
-                    "description": "[DIDA365:dida_1]",
-                    "completed": True,
-                    "updateDate": 200
-                }]
-
-            def get_todos(self, status=None):
-                return [dict(todo) for todo in self.todos]
-
-            def complete_todo(self, todo_id):
-                return True
-
-            def update_todo(self, todo_id, todo_data):
-                return todo_data
-
-            def create_todo(self, todo_data):
-                return todo_data
+        dida_api, zectrix_api = _make_v2_fakes(
+            [{"id": "dida_1", "projectId": "project_1",
+              "title": "联动测试任务", "content": "", "status": 0,
+              "priority": 0, "kind": "TEXT"}],
+            [{"id": "z1", "title": "联动测试任务",
+              "description": "[DIDA365:dida_1]", "completed": True,
+              "priority": 0}],
+        )
 
         log_stream = StringIO()
-        sync_logger = logging.getLogger("src.zectrix_sync.sync")
+        sync_logger = logging.getLogger("src.zectrix_sync.syncer_v2")
         sync_logger.setLevel(logging.INFO)
         handler = logging.StreamHandler(log_stream)
         sync_logger.addHandler(handler)
-
         try:
-            dida_api = FakeDidaAPI()
-            zectrix_api = FakeZectrixAPI()
-            sync_manager = SyncManager(dida_api, zectrix_api, FakeConfig())
-            sync_manager.sync()
+            sync_manager = SyncManager(dida_api, zectrix_api, V2Config())
+            assert sync_manager.sync() is True, "本轮同步应成功"
         finally:
             sync_logger.removeHandler(handler)
 
         log_text = log_stream.getvalue()
-        assert "完成联动：Zectrix 已完成 → 标记 DIDA365 完成" in log_text, \
-            f"未触发完成联动日志: {log_text}"
-        assert "标题：联动测试任务" in log_text, f"完成联动日志未包含标题: {log_text}"
+        assert "标记 DIDA365 完成" in log_text, f"未触发完成联动日志: {log_text}"
+        assert "联动测试任务" in log_text, f"完成联动日志未包含任务标题: {log_text}"
+        assert dida_api.completed == ["dida_1"], \
+            f"未真正调用完成接口: {dida_api.completed}"
         return True
-    except Exception as e:
-        logger.error(f"完成态联动日志标题测试失败: {str(e)}")
-        return False
+    finally:
+        _restore_state_file(original, tmp_path)
 
 
 def _use_temp_state_file():
@@ -1086,31 +1050,6 @@ def test_repeat_rule_mapping():
         return True
     except Exception as e:
         logger.error(f"重复规则映射测试失败: {str(e)}")
-        return False
-
-
-def test_timestamp_tie_break_prefers_dida():
-    """两端时间戳落到同一秒时，必须有一方胜出，不能两边都跳过"""
-    try:
-        from datetime import datetime as _dt
-
-        modified = "2026-03-05T00:00:00.000+0000"
-        same_second = int(_dt.fromisoformat(
-            "2026-03-05T00:00:00.000+00:00").timestamp())
-
-        class FakeConfig:
-            DIDA_PROJECT_ID = "project_1"
-            sync_completed = False
-
-        sync_manager = SyncManager(None, None, FakeConfig())
-
-        assert sync_manager.should_update_from_dida(
-            modified, same_second) is True, "时间相同时 DIDA 应当胜出"
-        assert sync_manager.should_update_from_zectrix(
-            same_second, modified) is False, "时间相同时 Zectrix 不应反向覆盖"
-        return True
-    except Exception as e:
-        logger.error(f"时间戳平局处理测试失败: {str(e)}")
         return False
 
 
@@ -1440,9 +1379,6 @@ def main():
     # 测试重复规则双向映射
     repeat_rule_test = test_repeat_rule_mapping()
 
-    # 测试时间戳平局时以 DIDA 为准
-    tie_break_test = test_timestamp_tie_break_prefers_dida()
-
     # v2 三路合并：纯函数、单向、dry-run、冲突、首次建基线
     merge_test = test_merge_snapshots_three_way()
     v2_pull_test = test_v2_pull_only_touches_zectrix()
@@ -1451,7 +1387,7 @@ def main():
     v2_bootstrap_test = test_v2_bootstrap_aligns_to_dida()
     v2_due_baseline_test = test_v2_baseline_due_survives_json_round_trip()
 
-    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test and all_day_test and timed_task_test and repeat_rule_test and tie_break_test and merge_test and v2_pull_test and v2_dry_run_test and v2_conflict_test and v2_bootstrap_test and v2_due_baseline_test:
+    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test and all_day_test and timed_task_test and repeat_rule_test and merge_test and v2_pull_test and v2_dry_run_test and v2_conflict_test and v2_bootstrap_test and v2_due_baseline_test:
         logger.info("所有测试通过！")
     else:
         logger.error("测试失败！")

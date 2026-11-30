@@ -1,4 +1,6 @@
+import logging
 import os
+
 from dotenv import load_dotenv
 
 
@@ -63,11 +65,18 @@ class Config:
         self.map_repeat_to_zectrix = os.getenv(
             "MAP_REPEAT_TO_ZECTRIX", "false").lower() == "true"
 
-        # 同步引擎：v1=时间戳竞争（默认，当前线上行为），v2=基线三路合并
-        self.sync_engine = str(os.getenv("SYNC_ENGINE", "v1")).strip().lower()
-        # v2 专用：只打印动作不写远端、不落盘
+        # 同步引擎：v1 已移除，现在固定为 v2 基线三路合并。
+        # 保留 SYNC_ENGINE 的读取只为提示老配置失效，不影响行为。
+        legacy_engine = str(os.getenv("SYNC_ENGINE", "")).strip().lower()
+        if legacy_engine and legacy_engine != "v2":
+            logging.getLogger(__name__).warning(
+                f"⚠️ SYNC_ENGINE={legacy_engine} 已失效（v1 引擎已移除），"
+                f"仍按 v2 执行；可以从 .env 删掉这一行")
+        self.sync_engine = "v2"
+
+        # 只打印动作不写远端、不落盘
         self.dry_run = os.getenv("DRY_RUN", "false").lower() == "true"
-        # v2 专用：两端同时修改同一字段时以哪端为准（dida / zectrix）
+        # 两端同时修改同一字段时以哪端为准（dida / zectrix）
         self.conflict_prefer = str(
             os.getenv("CONFLICT_PREFER", "dida")).strip().lower()
 

@@ -23,7 +23,13 @@ Zectrix 墨水屏待办事项与 DIDA365（滴答清单开放 API）之间的同
 - dida_api.py: DIDA365 API 封装。
 - zectrix_api.py: Zectrix API 封装。
 - mapper.py: 两端字段和时间格式映射。
-- sync.py: 单次同步与双向同步逻辑。
+- sync.py: 对外入口 `SyncManager`（状态文件、运行抬头、统计、退出码）。
+- syncer_v2.py: 同步引擎本体（拉取、一对一合并、新建、孤儿处理）。
+- merge.py: 三路合并纯函数（无网络依赖，单测主力）。
+- state.py: 状态文件读写（links 基线、seen ids、原子落盘）。
+- stats.py: 单轮计数与统计文案。
+- logfmt.py: 任务日志的对齐格式化。
+- errors.py: 统一异常（`SyncAborted` / `AuthError`）。
 - error_handler.py: 重试和 API 错误处理装饰器。
 - logger.py: 日志配置。
 - test.py: 本地验证脚本。
@@ -56,9 +62,8 @@ pip install -r requirements.txt
 | AUTO_COMPLETE_MISSING | 否 | false                        | DIDA 侧找不到对应任务时是否自动把 Zectrix 任务标完成 |
 | MAX_AUTO_COMPLETE | 否 | 3                                | 单轮自动完成的上限，防止误标雪崩 |
 | MAP_REPEAT_TO_ZECTRIX | 否 | false                        | 是否把 DIDA 的重复规则映射成 Zectrix 的 repeatType |
-| SYNC_ENGINE     | 否   | v1                                | 同步引擎：v1=时间戳竞争，v2=基线三路合并 |
-| DRY_RUN         | 否   | false                             | 仅 v2：只打印动作，不写远端、不落盘 |
-| CONFLICT_PREFER | 否   | dida                              | 仅 v2：两端同时改了同一字段时以哪端为准 |
+| DRY_RUN         | 否   | false                             | 只打印动作，不写远端、不落盘（预览用） |
+| CONFLICT_PREFER | 否   | dida                              | 两端同时改了同一字段时以哪端为准 |
 
 示例：
 
@@ -89,13 +94,11 @@ python main.py
 
 ## 验证脚本
 
-可以运行 test.py 做本地检查：
-
 ```bash
-python test.py
+PYTHONPATH=. python tests/test.py
 ```
 
-这个脚本会检查配置加载、字段映射，以及首次从 Zectrix 创建 DIDA 任务后是否会回写 DIDA ID 标记。
+覆盖字段映射、三路合并纯函数、dry-run 零写入、冲突裁决、首次建基线、孤儿任务、重复任务、完成联动等；测试会把状态文件重定向到临时路径，不会污染 `data/sync_state.json`。
 
 ## 同步规则
 
@@ -173,24 +176,15 @@ Zectrix 没有可直接保存外部 ID 的字段，所以项目使用 descriptio
 
 ## 同步引擎
 
-| 引擎 | 判定方式 | 说明 |
-|---|---|---|
-| `v1`（默认） | 字段指纹 + 双方时间戳 | 现有线上行为，最后写入者胜 |
-| `v2` | 基线三路合并 | 状态文件记录每个任务上次一致时的快照，比对「本端现状 vs 基线」判断谁改了什么；两端都改同一字段时按 `CONFLICT_PREFER` 裁决并记冲突日志 |
+只有一套：**基线三路合并**。状态文件里记录每个任务上次一致时的快照（`links.baseline`），每轮比对「本端现状 vs 基线」判断谁改了什么；两端都改同一字段时按 `CONFLICT_PREFER` 裁决并记冲突日志。
 
-v2 建议这样上手：
+历史上的 v1（字段指纹 + 时间戳竞争）已删除，`SYNC_ENGINE` 不再有开关作用——老配置里留着 `SYNC_ENGINE=v1` 会在启动时告警提示删掉。
+
+首次运行（状态文件里还没有 `links`）会以 DIDA365 为准对齐一次并建立基线，之后才进入双向合并。想先看它打算做什么：
 
 ```bash
-# 先空跑，只看它会做什么，不写任何数据
-SYNC_ENGINE=v2 DRY_RUN=true python main.py
-
-# 确认无误后写进 config/.env，长期启用
-SYNC_ENGINE=v2
+DRY_RUN=true python main.py    # 只打印拟执行动作，不写远端、不落盘
 ```
-
-v2 首次运行（状态文件里还没有 `links`）会以 DIDA365 为准对齐一次并建立基线，之后才进入双向合并。
-
-⚠️ 回退时删掉 `.env` 里的 `SYNC_ENGINE` 即可回到 v1，但要注意：**v1 会把状态文件重写成旧格式，丢掉 `links` 基线**，再切回 v2 时会重新对齐建基线（存量一致时是零写入，不会有副作用）。两个引擎不要同时对同一份状态文件交替跑，否则 v1 期间的改动不会被基线记录，切回 v2 会被误判成冲突。
 
 ## 已知限制
 
