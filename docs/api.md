@@ -572,11 +572,13 @@ zectrix_changed = 当前 Zectrix 快照 != baseline
 }
 ```
 
-`links` 只在 v2 引擎下有内容，v1 运行时原样保留。
+⚠️ `links` 只在 v2 引擎下维护。**v1 的 `_save_state` 会把状态文件重写成 v2 格式（只保留 `last_sync_completion_time` 与 `seen_dida_ids`），`links` 会被丢弃**；下次切回 v2 时会重新「以 DIDA 为准对齐一次」再建基线。
+
+这是有意为之：让 v1 保留一份过期的基线更糟——v1 改了任务却不更新 baseline，v2 回来会看到「两端都偏离基线」从而误判冲突并跳过本该做的写入。所以**同一份状态文件不要混跑两个引擎**，切换时以最后一次运行的引擎为准。
 
 用途：
 
-- 记录最近一次完整同步结束的 UTC Unix 时间戳（v1 作为反向同步屏障；v2 改用 links 基线）。
+- `last_sync_completion_time`：记录最近一次完整同步结束的 UTC Unix 时间戳（v1 作为反向同步屏障；v2 改用 links 基线）。
 - 在 Zectrix -> DIDA365 反向更新前，若 zectrix.updateDate <= last_sync_completion_time，则跳过更新，减少“上一轮同步写回触发下一轮反向覆盖”的风险（仅 v1）。
 
 ## 9. 调试提示
