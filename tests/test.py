@@ -980,6 +980,137 @@ def test_orphan_task_completed_when_explicitly_enabled():
         _restore_state_file(original, tmp_path)
 
 
+def test_mapper_all_day_uses_local_midnight():
+    """全天任务：本地 0 点要转成前一天 16:00Z，并显式写 isAllDay"""
+    try:
+        payload = Mapper.zectrix_to_dida({
+            "title": "全天任务",
+            "description": "",
+            "dueDate": "2026-03-05",
+            "dueTime": None,
+            "priority": 0,
+            "completed": False
+        })
+        assert payload.get("dueDate") == "2026-03-04T16:00:00Z", \
+            f"全天任务日期换算错误: {payload.get('dueDate')}"
+        assert payload.get("startDate") == payload.get("dueDate")
+        assert payload.get("isAllDay") is True, "全天任务未写 isAllDay"
+        assert payload.get("timeZone") == "Asia/Shanghai"
+
+        # 回程应还原成同一天、且没有具体时间
+        back = Mapper.dida_to_zectrix({
+            "id": "d1",
+            "title": "全天任务",
+            "dueDate": payload["dueDate"],
+            "startDate": payload["startDate"],
+            "isAllDay": True,
+            "status": 0,
+            "priority": 0,
+        })
+        assert back.get("dueDate") == "2026-03-05", \
+            f"全天任务回程日期错误: {back.get('dueDate')}"
+        assert back.get("dueTime") is None, \
+            f"全天任务不应有 dueTime: {back.get('dueTime')}"
+        return True
+    except Exception as e:
+        logger.error(f"全天任务时区映射测试失败: {str(e)}")
+        return False
+
+
+def test_mapper_timed_task_and_midnight():
+    """带时间任务：00:00 也属于合法时间，不能被当成全天丢掉"""
+    try:
+        payload = Mapper.zectrix_to_dida({
+            "title": "定时任务",
+            "description": "",
+            "dueDate": "2026-03-05",
+            "dueTime": "08:30",
+            "priority": 0,
+            "completed": False
+        })
+        assert payload.get("dueDate") == "2026-03-05T00:30:00Z", \
+            f"带时间任务换算错误: {payload.get('dueDate')}"
+        assert payload.get("isAllDay") is False
+
+        # DIDA 返回的 16:00Z 在北京时间就是次日 00:00，必须保留 dueTime
+        back = Mapper.dida_to_zectrix({
+            "id": "d2",
+            "title": "零点任务",
+            "dueDate": "2026-03-04T16:00:00+0000",
+            "isAllDay": False,
+            "status": 0,
+            "priority": 0,
+        })
+        assert back.get("dueDate") == "2026-03-05"
+        assert back.get("dueTime") == "00:00", \
+            f"00:00 被丢弃: {back.get('dueTime')}"
+        return True
+    except Exception as e:
+        logger.error(f"带时间任务映射测试失败: {str(e)}")
+        return False
+
+
+def test_repeat_rule_mapping():
+    """RRULE 与 Zectrix 重复字段的双向映射"""
+    try:
+        cases = [
+            ("RRULE:FREQ=DAILY;INTERVAL=1", {"repeatType": "daily"}),
+            ("RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=MO",
+             {"repeatType": "weekly", "repeatWeekday": 1}),
+            ("RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=SU",
+             {"repeatType": "weekly", "repeatWeekday": 0}),
+            ("RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=15",
+             {"repeatType": "monthly", "repeatDay": 15}),
+            ("RRULE:FREQ=YEARLY;INTERVAL=1;BYMONTH=3;BYMONTHDAY=8",
+             {"repeatType": "yearly", "repeatMonth": 3, "repeatDay": 8}),
+        ]
+        for rule, expected in cases:
+            actual = Mapper.dida_repeat_to_zectrix(rule)
+            assert actual == expected, f"{rule} 解析错误: {actual}"
+
+        # Zectrix 表达不了的规则必须放弃，不能降级成 daily
+        assert Mapper.dida_repeat_to_zectrix(
+            "RRULE:FREQ=DAILY;INTERVAL=350") == {}, "INTERVAL>1 不该被映射"
+        assert Mapper.dida_repeat_to_zectrix("") == {}
+
+        assert Mapper.zectrix_repeat_to_dida(
+            {"repeatType": "daily"}) == "RRULE:FREQ=DAILY;INTERVAL=1"
+        assert Mapper.zectrix_repeat_to_dida(
+            {"repeatType": "weekly", "repeatWeekday": 1}
+        ) == "RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=MO"
+        assert Mapper.zectrix_repeat_to_dida(
+            {"repeatType": "none"}) is None
+        return True
+    except Exception as e:
+        logger.error(f"重复规则映射测试失败: {str(e)}")
+        return False
+
+
+def test_timestamp_tie_break_prefers_dida():
+    """两端时间戳落到同一秒时，必须有一方胜出，不能两边都跳过"""
+    try:
+        from datetime import datetime as _dt
+
+        modified = "2026-03-05T00:00:00.000+0000"
+        same_second = int(_dt.fromisoformat(
+            "2026-03-05T00:00:00.000+00:00").timestamp())
+
+        class FakeConfig:
+            DIDA_PROJECT_ID = "project_1"
+            sync_completed = False
+
+        sync_manager = SyncManager(None, None, FakeConfig())
+
+        assert sync_manager.should_update_from_dida(
+            modified, same_second) is True, "时间相同时 DIDA 应当胜出"
+        assert sync_manager.should_update_from_zectrix(
+            same_second, modified) is False, "时间相同时 Zectrix 不应反向覆盖"
+        return True
+    except Exception as e:
+        logger.error(f"时间戳平局处理测试失败: {str(e)}")
+        return False
+
+
 def main():
     """运行所有测试"""
     logger.info("开始测试...")
@@ -1023,7 +1154,19 @@ def main():
     # 测试显式开启开关后才允许自动完成孤儿任务
     orphan_autocomplete_test = test_orphan_task_completed_when_explicitly_enabled()
 
-    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test:
+    # 测试全天任务时区换算与 isAllDay 回写
+    all_day_test = test_mapper_all_day_uses_local_midnight()
+
+    # 测试带时间任务与 00:00 的保留
+    timed_task_test = test_mapper_timed_task_and_midnight()
+
+    # 测试重复规则双向映射
+    repeat_rule_test = test_repeat_rule_mapping()
+
+    # 测试时间戳平局时以 DIDA 为准
+    tie_break_test = test_timestamp_tie_break_prefers_dida()
+
+    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test and all_day_test and timed_task_test and repeat_rule_test and tie_break_test:
         logger.info("所有测试通过！")
     else:
         logger.error("测试失败！")

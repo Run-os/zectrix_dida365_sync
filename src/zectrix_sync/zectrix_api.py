@@ -13,6 +13,13 @@ logger = logging.getLogger(__name__)
 # (连接超时, 读超时)
 _DEFAULT_TIMEOUT = (5, 20)
 
+# 只读字段：Zectrix 的创建/更新接口不接受这些，传了也没用，统一剥掉
+_READ_ONLY_FIELDS = ("status", "completed", "updateDate", "createDate")
+
+
+def _strip_read_only(payload):
+    return {k: v for k, v in payload.items() if k not in _READ_ONLY_FIELDS}
+
 
 class ZectrixAPI:
     def __init__(self, api_base, api_key, device_id):
@@ -67,6 +74,7 @@ class ZectrixAPI:
     @handle_write_error
     def create_todo(self, todo_data):
         """创建待办（非幂等，不重试）"""
+        todo_data = _strip_read_only(todo_data)
         if "deviceId" not in todo_data:
             todo_data["deviceId"] = self.device_id
         data = self._request("POST", "/todos", json=todo_data)
@@ -75,6 +83,7 @@ class ZectrixAPI:
     @handle_write_error
     def update_todo(self, todo_id, todo_data):
         """更新待办（部分更新：只提交传入的字段）"""
+        todo_data = _strip_read_only(todo_data)
         # dueDate / dueTime 传 None 表示清空，需保持字段存在
         if "dueDate" in todo_data and todo_data["dueDate"] is None:
             todo_data["dueDate"] = None

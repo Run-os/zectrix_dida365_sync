@@ -254,25 +254,29 @@ class SyncManager:
         return dida_fp == zectrix_fp
 
     def should_update_from_dida(self, dida_modified_time, zectrix_update_date):
-        """判断是否应该从DIDA更新到Zectrix"""
+        """判断是否应该从DIDA更新到Zectrix
+
+        用浮点秒比较，避免毫秒被 int() 截断；两侧时间相同时也判 DIDA 胜，
+        否则一旦两端时间戳落在同一秒，两个方向都会返回 False 而永久不同步。
+        """
         try:
             if not dida_modified_time or not zectrix_update_date:
                 return True
             dt = datetime.fromisoformat(
                 dida_modified_time.replace("Z", "+00:00"))
-            return int(dt.timestamp()) > zectrix_update_date
+            return dt.timestamp() >= float(zectrix_update_date)
         except Exception:
             # 解析失败时默认更新
             return True
 
     def should_update_from_zectrix(self, zectrix_update_date, dida_modified_time):
-        """判断是否应该从Zectrix更新到DIDA"""
+        """判断是否应该从Zectrix更新到DIDA（时间相同时让 DIDA 胜）"""
         try:
             if not zectrix_update_date or not dida_modified_time:
                 return True
             dt = datetime.fromisoformat(
                 dida_modified_time.replace("Z", "+00:00"))
-            return zectrix_update_date > int(dt.timestamp())
+            return float(zectrix_update_date) > dt.timestamp()
         except Exception:
             return True
 
@@ -371,7 +375,9 @@ class SyncManager:
             is_recurring = self._is_recurring_dida_task(dida_task)
 
             # 规则3：Zectrix 已完成且该任务为重复任务时，仅删除 Zectrix 任务。
-            if zectrix_completed and is_recurring and zectrix_todo_id:
+            # 若开启了重复规则映射（设备端自己滚周期），则不能再删，否则会重复。
+            if (zectrix_completed and is_recurring and zectrix_todo_id
+                    and not getattr(self.config, "map_repeat_to_zectrix", False)):
                 self._log_task_info(
                     dida_task.get("title"),
                     f"重复任务且Zectrix已完成，删除Zectrix旧周期任务，任务ID：{zectrix_todo_id}"
@@ -434,7 +440,10 @@ class SyncManager:
             dida_id = dida_task.get("id")
             dida_modified_time = dida_task.get("modifiedTime")
             title = dida_task.get("title")
-            zectrix_todo_data = Mapper.dida_to_zectrix(dida_task)
+            zectrix_todo_data = Mapper.dida_to_zectrix(
+                dida_task,
+                include_repeat=getattr(
+                    self.config, "map_repeat_to_zectrix", False))
             new_completed = bool(zectrix_todo_data.get("completed"))
 
             if dida_id in zectrix_todo_map:
@@ -566,6 +575,16 @@ class SyncManager:
                 dida_task_data.setdefault(
                     "projectId", original_task.get("projectId"))
                 dida_task_data.setdefault("title", title)
+
+                # 用户在 Zectrix 清空了日期：必须显式传 null，
+                # 否则部分更新会保留 DIDA 侧原有的截止时间。
+                if ("dueDate" not in dida_task_data
+                        and original_task.get("dueDate")):
+                    dida_task_data["dueDate"] = None
+                    dida_task_data["startDate"] = None
+                    dida_task_data["isAllDay"] = False
+                    self._log_task_info(title, "清空 DIDA365 截止时间")
+
                 if self.dida_api.update_task(dida_id, dida_task_data) is None:
                     self.stats.failed += 1
                     self._log_task_warning(title, "❌ DIDA365 更新失败")
@@ -577,6 +596,12 @@ class SyncManager:
             self._log_task_info(title, "✏️ DIDA365 新建")
             dida_task_data.pop("id", None)
             dida_task_data["projectId"] = self.config.DIDA_PROJECT_ID
+
+            # Zectrix 的重复规则只能在这里一次性带过去（创建后改不了）
+            repeat_flag = Mapper.zectrix_repeat_to_dida(zectrix_todo)
+            if repeat_flag:
+                dida_task_data["repeatFlag"] = repeat_flag
+
             result = self.dida_api.create_task(dida_task_data)
             if result is None:
                 self.stats.failed += 1

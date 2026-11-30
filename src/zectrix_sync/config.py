@@ -57,6 +57,12 @@ class Config:
         except ValueError:
             self.max_auto_complete = 3
 
+        # 是否把 DIDA 的 repeatFlag 转成 Zectrix 的 repeatType/repeatWeekday 等。
+        # 默认关闭：Zectrix 侧沿用「删除旧周期 + 重新同步」的策略；若同时写入
+        # 重复规则，设备端会自己滚周期，与 DIDA 生成的周期撞车产生重复任务。
+        self.map_repeat_to_zectrix = os.getenv(
+            "MAP_REPEAT_TO_ZECTRIX", "false").lower() == "true"
+
         # 验证必要的配置
         if not self.api_key:
             raise ValueError("API_KEY is required")

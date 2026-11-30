@@ -17,6 +17,7 @@
 | SYNC_COMPLETED  | 否   | false                             | 是否同步已完成任务       |
 | AUTO_COMPLETE_MISSING | 否 | false                        | DIDA 侧找不到对应任务时是否自动标完成 |
 | MAX_AUTO_COMPLETE | 否 | 3                                | 单轮自动完成上限         |
+| MAP_REPEAT_TO_ZECTRIX | 否 | false                       | 是否把 repeatFlag 映射成 Zectrix 重复字段 |
 | SYNC_INTERVAL   | 否   | 300                               | 同步间隔时间（秒）       |
 | SYNC_DIRECTION  | 否   | bidirectional                     | 同步方向（暂未实际使用） |
 
@@ -327,9 +328,10 @@ Content-Type: application/json
 | title                          | title             | 直接映射，缺省为空字符串。                                                                                                                                                                                                            |
 | content                        | description       | 先取 content 文本，再在末尾拼接 DIDA 标记 [DIDA365:{id}]。                                                                                                                                                                            |
 | id                             | description       | 只要存在 id，就写入标记；若 content 非空，格式为 content + 空格 + 标记；若 content 为空，则 description 仅为标记。                                                                                                                    |
-| dueDate / startDate / isAllDay | dueDate / dueTime | 1) 若 dueDate 与 startDate 都为空，dueDate/dueTime 都置为 null。2) 若 dueDate 存在，先解析并转 Asia/Shanghai。3) dueDate 固定输出 yyyy-MM-dd。4) isAllDay=false 且本地时间不为 00:00 时才输出 dueTime=HH:mm，否则 dueTime 保持 null。 |
+| dueDate / startDate / isAllDay | dueDate / dueTime | 1) 若 dueDate 与 startDate 都为空，dueDate/dueTime 都置为 null。2) 若 dueDate 存在，按 ISO 里的偏移解析后转 Asia/Shanghai。3) dueDate 固定输出 yyyy-MM-dd。4) isAllDay=true（或老数据缺字段且时间为 00:00）时 dueTime 置空；否则输出 HH:mm，**00:00 也照常输出**。 |
+| repeatFlag                     | repeatType 等     | 仅在 `MAP_REPEAT_TO_ZECTRIX=true` 时映射，见 4.5。 |
 | priority(0/1/3/5)              | priority(0/1/2)   | 0->0, 1->0, 3->1, 5->2，未知值默认 0。                                                                                                                                                                                                |
-| status(0/2)                    | status(0/1)       | status=2 映射为 1（完成），否则为 0（未完成）。内部同时计算 completed = (status == 1)，供同步层使用。                                                                                                                                 |
+| status(0/2)                    | status(0/1)       | status=2 映射为 1（完成），否则为 0（未完成）。同时返回 completed 布尔值；Zectrix 的写接口不接受 status/completed，由同步层用 toggle 接口改状态。                                                                                     |
 
 补充说明：
 
@@ -345,14 +347,16 @@ Content-Type: application/json
 | description 中的 [DIDA365:{id}] | id                  | 先从 description 解析标记作为 DIDA 任务 ID；若无标记则 id 为 None。                                                                                                                               |
 | title                           | title               | 直接映射，缺省为空字符串。                                                                                                                                                                        |
 | description                     | content             | 去除 DIDA 标记后的纯文本写入 content。                                                                                                                                                            |
-| dueDate / dueTime               | startDate / dueDate | 1) dueDate+dueTime 同时存在：按 Asia/Shanghai 解析，再转 UTC，startDate=dueDate。2) 仅 dueDate 存在：按本地 00:00 解析后转 UTC，startDate=dueDate。3) dueDate 为空：不写 startDate/dueDate 字段。 |
+| dueDate / dueTime               | startDate / dueDate | 1) dueDate+dueTime 同时存在：按北京时间的墙钟解析，转 UTC 后 startDate=dueDate，isAllDay=false。2) 仅 dueDate 存在：按**北京时间 0 点**解析转 UTC（即前一天 16:00Z），isAllDay=true。3) dueDate 为空：不写时间字段，由同步层在「原任务有日期」时显式传 null 清空。 |
+| dueDate / dueTime               | isAllDay / timeZone | 存在日期时显式写 isAllDay，并固定 timeZone=Asia/Shanghai，保证 DIDA 侧显示的日期与设备一致。 |
+| repeatType 等（仅新建时）        | repeatFlag          | 见 4.5；Zectrix 的重复规则不可更新，只在创建 DIDA 任务时带过去。 |
 | priority(0/1/2)                 | priority(0/3/5)     | 0->0, 1->3, 2->5，未知值默认 0。                                                                                                                                                                  |
-| completed(bool)                 | status(0/2)         | completed=true 映射为 2（完成），否则为 0。                                                                                                                                                       |
 
 补充说明：
 
-- zectrix_to_dida 结果里仅在 due_date 非空时才附带 startDate 与 dueDate。
+- zectrix_to_dida 结果里仅在 due_date 非空时才附带 startDate / dueDate / isAllDay / timeZone。
 - 反向更新时若 id 存在，会走更新；id 不存在则走新建并强制补 projectId。
+- 不再输出 status 字段：DIDA 的更新接口不接受 status，完成任务只能用 /complete。
 
 ### 4.3 时间处理
 
@@ -377,6 +381,23 @@ Content-Type: application/json
 5. status 统一成 DIDA 语义（0 未完成 / 2 完成）后比较。
 
 结论：若两端指纹一致，则即使时间戳满足“可更新”，也会直接跳过该任务更新。
+
+### 4.5 重复规则映射（`MAP_REPEAT_TO_ZECTRIX`）
+
+DIDA 用 `repeatFlag`（RFC 5545 RRULE），Zectrix 用 `repeatType` + `repeatWeekday`/`repeatMonth`/`repeatDay`。
+
+| RRULE | Zectrix |
+|---|---|
+| `FREQ=DAILY;INTERVAL=1` | `repeatType=daily` |
+| `FREQ=WEEKLY;BYDAY=MO` | `repeatType=weekly`, `repeatWeekday=1`（SU=0…SA=6） |
+| `FREQ=MONTHLY;BYMONTHDAY=15` | `repeatType=monthly`, `repeatDay=15` |
+| `FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=8` | `repeatType=yearly`, `repeatMonth=3`, `repeatDay=8` |
+
+约束：
+
+- `INTERVAL` 不为 1 的规则（例如 `INTERVAL=350`）Zectrix 无法表达，**直接放弃映射**，不降级成 daily。
+- `MAP_REPEAT_TO_ZECTRIX` 默认 false：DIDA→Zectrix 方向沿用「Zectrix 完成后删除旧周期、等 DIDA 生成新周期再同步」的策略。开启后会写入重复字段，同时**停用**删除旧周期规则（否则设备端与 DIDA 各滚一套周期会重复）。
+- Zectrix→DIDA 方向不受该开关影响：新建 DIDA 任务时，若 Zectrix 侧有有效重复规则就带 `repeatFlag`（创建后 Zectrix 改不了重复规则）。
 
 ## 5. 同步行为
 
@@ -441,9 +462,10 @@ Zectrix 任务通过 description 中的 DIDA ID 标记与 DIDA365 任务建立�
 3. 字段指纹比较：若 title/content/dueDate/status 四字段一致，直接跳过。
 4. 非同步类型检查：若对应的 DIDA 任务 kind 不在 {TEXT, CHECKLIST} 中，直接跳过。
 5. 上次同步保护：若 zectrix.updateDate <= last_sync_completion_time，跳过，避免上一轮写回触发反向覆盖。
-6. 时间戳比较：仅当 zectrix.updateDate > dida.modifiedTime 时，执行 update_task；否则记录"DIDA365 较新，跳过更新"。
+6. 时间戳比较：仅当 zectrix.updateDate > dida.modifiedTime 时，执行 update_task；相等时以 DIDA 为准（避免同秒死锁）。
 7. 更新前补齐必要字段：确保 id、projectId、title 存在。
-8. 若 `dida_id` 不存在（Zectrix 侧新建任务），执行 create_task，并强制写入 DIDA_PROJECT_ID；
+8. 若 Zectrix 侧清空了日期（payload 无 dueDate）而原 DIDA 任务有 dueDate，显式传 `dueDate=null`、`startDate=null`、`isAllDay=false` 清空，否则部分更新会保留旧日期。
+9. 若 `dida_id` 不存在（Zectrix 侧新建任务），执行 create_task，并强制写入 DIDA_PROJECT_ID；有新有效重复规则时同时带 repeatFlag；
    若 `dida_id` 存在但本轮没拿到对应 DIDA 任务，**一律跳过、绝不新建**，避免 200 条上限造成重复任务。
 
 ### 5.6 新建后的关联回写

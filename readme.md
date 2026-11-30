@@ -55,6 +55,7 @@ pip install -r requirements.txt
 | SYNC_COMPLETED  | 否   | false                             | 是否同步已完成任务               |
 | AUTO_COMPLETE_MISSING | 否 | false                        | DIDA 侧找不到对应任务时是否自动把 Zectrix 任务标完成 |
 | MAX_AUTO_COMPLETE | 否 | 3                                | 单轮自动完成的上限，防止误标雪崩 |
+| MAP_REPEAT_TO_ZECTRIX | 否 | false                        | 是否把 DIDA 的重复规则映射成 Zectrix 的 repeatType |
 
 示例：
 
