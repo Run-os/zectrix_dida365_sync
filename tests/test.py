@@ -1327,6 +1327,36 @@ def test_v2_baseline_due_survives_json_round_trip():
         _restore_state_file(original, tmp_path)
 
 
+def test_no_duplicate_when_marker_write_fails():
+    """新建 DIDA 任务后回写标记失败，下一轮不能再建一条
+
+    回归点：links 必须在下发回写之前记好，且失败也要落盘，
+    否则 DIDA 侧会每轮叠加一条重复任务。
+    """
+    original, tmp_path = _use_temp_state_file()
+    try:
+        dida_api, zectrix_api = _make_v2_fakes(
+            [],
+            [{"id": "z1", "title": "无标记待办", "description": "",
+              "completed": False, "priority": 0}],
+        )
+        # 模拟回写 description 一直失败（超时 / 5xx）
+        zectrix_api.update_todo = lambda todo_id, payload: None
+
+        first = SyncManager(dida_api, zectrix_api, V2Config())
+        assert first.sync() is False, "回写失败时本轮应判为不成功"
+        assert len(dida_api.created) == 1, f"首轮应只建 1 条: {dida_api.created}"
+        assert os.path.exists(tmp_path), "失败时也必须落盘，否则下轮会重复创建"
+
+        second = SyncManager(dida_api, zectrix_api, V2Config())
+        second.sync()
+        assert len(dida_api.created) == 1, \
+            f"第二轮重复创建了: {[t.get('title') for t in dida_api.created]}"
+        return True
+    finally:
+        _restore_state_file(original, tmp_path)
+
+
 def main():
     """运行所有测试"""
     logger.info("开始测试...")
@@ -1387,7 +1417,10 @@ def main():
     v2_bootstrap_test = test_v2_bootstrap_aligns_to_dida()
     v2_due_baseline_test = test_v2_baseline_due_survives_json_round_trip()
 
-    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test and all_day_test and timed_task_test and repeat_rule_test and merge_test and v2_pull_test and v2_dry_run_test and v2_conflict_test and v2_bootstrap_test and v2_due_baseline_test:
+    # 回写标记失败时不能重复创建任务
+    no_dup_test = test_no_duplicate_when_marker_write_fails()
+
+    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test and all_day_test and timed_task_test and repeat_rule_test and merge_test and v2_pull_test and v2_dry_run_test and v2_conflict_test and v2_bootstrap_test and v2_due_baseline_test and no_dup_test:
         logger.info("所有测试通过！")
     else:
         logger.error("测试失败！")

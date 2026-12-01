@@ -91,6 +91,19 @@ class SyncState:
     def drop_link(self, dida_id):
         self.links.pop(dida_id, None)
 
+    def zectrix_index(self):
+        """zectrix_id -> dida_id
+
+        description 里的 [DIDA365:xxx] 只是冗余标记：新建时若回写标记失败，
+        下一轮就只剩 links 这一条线索，靠它把待办认回来，避免重复创建。
+        """
+        index = {}
+        for dida_id, link in self.links.items():
+            zectrix_id = link.get("zectrix_id")
+            if zectrix_id:
+                index[zectrix_id] = dida_id
+        return index
+
     # ------------------------------------------------------------------
     # 落盘
     # ------------------------------------------------------------------

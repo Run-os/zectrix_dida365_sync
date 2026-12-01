@@ -1,11 +1,16 @@
 import logging
+import os
 import sys
 
 from src.zectrix_sync.config import Config
 from src.zectrix_sync.dida_api import DidaAPI
-from src.zectrix_sync.zectrix_api import ZectrixAPI
-from src.zectrix_sync.sync import SyncManager
+from src.zectrix_sync.lock import SingleInstanceLock
 from src.zectrix_sync.logger import setup_logger
+from src.zectrix_sync.sync import SyncManager
+from src.zectrix_sync.zectrix_api import ZectrixAPI
+
+_PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+_LOCK_FILE = os.path.join(_PROJECT_ROOT, "data", ".sync.lock")
 
 # 配置日志
 setup_logger()
@@ -13,6 +18,14 @@ logger = logging.getLogger(__name__)
 
 
 def main():
+    # 单实例：两个进程同时跑会基于同一份旧基线重复建任务
+    lock = SingleInstanceLock(_LOCK_FILE)
+    if not lock.acquire():
+        logger.warning(
+            f"⚠️ 已有同步实例在运行（PID {lock.holder_pid or '未知'}），本次跳过")
+        logging.shutdown()
+        return 0
+
     exit_code = 0
     try:
         # 加载配置
@@ -33,11 +46,12 @@ def main():
         logger.error(f"❌ 启动失败，本轮未执行同步：{str(e)}")
         exit_code = 1
     finally:
+        lock.release()
         logging.shutdown()
 
-    # 失败时返回非零退出码，便于计划任务/监控感知
-    sys.exit(exit_code)
+    return exit_code
 
 
 if __name__ == "__main__":
-    main()
+    # 失败时返回非零退出码，便于计划任务/监控感知
+    sys.exit(main())

@@ -79,30 +79,42 @@ class SyncManager:
             service.run()
         except SyncAborted as e:
             self._log_aborted(e, started)
+            self._persist(service)
             return False
         except AuthError as e:
             self._log_aborted(f"认证失败：{e}", started)
+            self._persist(service)
             return False
         except Exception as e:
             logger.error(f"❌ 同步失败：{str(e)}")
             logger.info(f"📊 本轮结果：{service.stats.as_summary()}"
                         f"（耗时 {time.monotonic() - started:.1f}s）")
+            self._persist(service)
             raise
 
         elapsed = time.monotonic() - started
         logger.info(f"📊 本轮结果：{service.stats.as_summary()}"
                     f"（耗时 {elapsed:.1f}s）")
 
+        # 无论成败都落盘：links 只在对应写操作成功后才推进，失败的任务基线不动，
+        # 下一轮仍会重试。但「已经成功新建」的关联必须留下，否则会重复创建。
+        self._persist(service)
+
         if service.stats.failed:
             logger.warning(
                 f"⚠️ 本轮有 {service.stats.failed} 处写入失败，"
-                f"未推进同步屏障，下一轮会重试")
+                f"下一轮会重试未完成的部分")
             return False
 
         if service.dry_run:
             logger.info("🧪 DRY-RUN 结束：未写入远端数据，也未更新状态文件")
             return True
 
-        self.state.save()
         logger.info("✅ 同步完成")
         return True
+
+    def _persist(self, service):
+        """落盘状态；dry-run 下什么都不写"""
+        if service.dry_run:
+            return
+        self.state.save()

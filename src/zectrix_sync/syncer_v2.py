@@ -162,8 +162,13 @@ class SyncV2:
 
         zectrix_by_marker = {}
         unmarked_todos = []
+        linked_by_zectrix_id = self.state.zectrix_index()
         for todo in todos:
             dida_id = Mapper.extract_dida_id(todo.get("description") or "")
+            if not dida_id:
+                # 标记可能没回写成功（新建后写 description 失败），用 links 反查补上，
+                # 否则这条待办会被当成「设备侧新建」再推一条到 DIDA
+                dida_id = linked_by_zectrix_id.get(todo.get("id"))
             if dida_id:
                 zectrix_by_marker[dida_id] = todo
             else:
@@ -436,16 +441,24 @@ class SyncV2:
         self.stats.created_zectrix += 1
 
         created_id = self._extract_id(created)
-        if created_id and snapshot["completed"]:
-            # Zectrix 创建接口不接受 status，完成后要补一次 toggle
+        if not created_id:
+            self.stats.failed += 1
+            self._warn(title, "已新建但未返回任务 ID，无法建立关联（下轮可能重复创建）")
+            return
+
+        # Zectrix 创建接口不接受 status，已完成任务要补一次 toggle
+        baseline = snapshot
+        if snapshot["completed"]:
             if self._set_zectrix_completed({"id": created_id,
                                             "completed": False}, True):
                 self.stats.completed_linked += 1
             else:
                 self.stats.failed += 1
+                # toggle 没成功：基线按设备实际状态（未完成）记，下一轮会再补一次；
+                # 若基线谎称已完成，后续合并会反过来把滴答侧判成「被取消完成」
+                baseline = dict(snapshot, completed=False)
 
-        if created_id:
-            self.state.set_link(dida_id, created_id, snapshot)
+        self.state.set_link(dida_id, created_id, baseline)
 
     def _create_dida_task(self, todo):
         snapshot = zectrix_snapshot(todo)
@@ -480,8 +493,13 @@ class SyncV2:
 
         created_id = self._extract_id(created)
         if not created_id:
-            self._warn(title, "已新建但未返回任务 ID，无法回写标记")
+            self.stats.failed += 1
+            self._warn(title, "已新建但未返回任务 ID，无法建立关联（下轮可能重复创建）")
             return
+
+        # 先记关联再回写标记：回写失败时 links 仍记得这条对应关系，
+        # 下一轮能认回来，不会在 DIDA 侧再建一条重复任务。
+        self.state.set_link(created_id, todo.get("id"), snapshot)
 
         # 回写关联标记
         description = build_description(snapshot["content"], created_id)
@@ -490,17 +508,20 @@ class SyncV2:
                 lambda: self.zectrix_api.update_todo(
                     todo.get("id"), {"description": description})):
             self.stats.failed += 1
-            self._warn(title, "回写 DIDA ID 到 Zectrix 未成功")
-            return
-        self.stats.updated_zectrix += 1
+            self._warn(title, "回写 DIDA ID 到 Zectrix 未成功（已靠 links 记住关联）")
+        else:
+            self.stats.updated_zectrix += 1
 
         # 新建的 DIDA 任务状态为未完成；若 Zectrix 侧已完成则补一次完成
         if snapshot["completed"]:
             if self._complete_dida({"id": created_id,
                                     "projectId": payload["projectId"]}):
                 self.stats.completed_linked += 1
-
-        self.state.set_link(created_id, todo.get("id"), snapshot)
+            else:
+                self.stats.failed += 1
+                # 同上：基线按 DIDA 实际状态（未完成）记，下一轮会重新判定并再补一次
+                self.state.set_link(created_id, todo.get("id"),
+                                    dict(snapshot, completed=False))
 
     # ------------------------------------------------------------------
     # 孤儿任务
