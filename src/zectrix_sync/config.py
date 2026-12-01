@@ -93,6 +93,13 @@ class Config:
         self.sync_undated = os.getenv(
             "SYNC_UNDATED", "false").lower() == "true"
 
+        # DIDA_COMPLETED_MONTHS 已被「时间窗 + 二分补拉」取代，读到只做提示
+        legacy_months = str(os.getenv("DIDA_COMPLETED_MONTHS", "")).strip()
+        if legacy_months:
+            logging.getLogger(__name__).warning(
+                f"⚠️ DIDA_COMPLETED_MONTHS={legacy_months} 已失效（由 "
+                f"SYNC_WINDOW_* 时间窗与二分补拉取代），可以从 .env 删掉这一行")
+
         # 同步引擎：v1 已移除，现在固定为 v2 基线三路合并。
         # 保留 SYNC_ENGINE 的读取只为提示老配置失效，不影响行为。
         legacy_engine = str(os.getenv("SYNC_ENGINE", "")).strip().lower()
