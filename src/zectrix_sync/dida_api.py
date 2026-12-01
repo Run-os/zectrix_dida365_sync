@@ -1,4 +1,5 @@
 import logging
+from datetime import datetime, timedelta, timezone
 
 import requests
 
@@ -12,6 +13,13 @@ logger = logging.getLogger(__name__)
 
 # (连接超时, 读超时)
 _DEFAULT_TIMEOUT = (5, 20)
+
+_LOCAL_TZ = timezone(timedelta(hours=8))
+_TS_FORMAT = "%Y-%m-%dT%H:%M:%S%z"
+# filter 单次返回上限
+_FILTER_LIMIT = 200
+# 确认任务是否存在时，在它的日期前后各放宽几天（覆盖时区换算与跨日）
+_EXISTS_SPAN_DAYS = 2
 
 
 class DidaAPI:
@@ -99,26 +107,50 @@ class DidaAPI:
         self._request("DELETE", f"/project/{project_id}/task/{task_id}")
         return {"success": True}
 
-    def task_exists(self, project_id, task_id):
+    def task_exists(self, project_id, task_id, due_date=None):
         """确认任务是否还存在
 
-        用来区分「用户删了」和「被 200 条上限挤出结果集」。删除是不可逆操作，
-        所以这里不做重试、也不把错误当成「不存在」：
+        ⚠️ 不能用 `GET /project/{pid}/task/{tid}`：实测任务被删除后它**仍然返回
+        200 和完整对象**（`deleted` / `deletedTime` 都是 null），只有 `filter`
+        会把已删任务排除。所以这里用「项目 + 该任务日期附近的时间窗」精确查询。
+
+        Args:
+            due_date: 任务的日期（Zectrix 风格 yyyy-MM-dd 即可）。没有日期就
+                      无法界定结果集，直接返回 None，让调用方保持原状。
 
         Returns:
-            True  -> 任务还在（只是没出现在 filter 结果里）
-            False -> 服务端明确返回 404
-            None  -> 查询失败，无法判断（调用方必须保持原状）
+            True  -> 还在（只是没出现在本轮 200 条结果里）
+            False -> 确实已删除
+            None  -> 无法判断（没有日期 / 查询失败 / 该窗口结果仍触顶）
         """
-        try:
-            self._request("GET", f"/project/{project_id}/task/{task_id}")
-            return True
-        except requests.HTTPError as e:
-            response = getattr(e, "response", None)
-            if response is not None and response.status_code == 404:
-                return False
-            logger.warning(f"确认任务是否存在失败，按「不确定」处理：{str(e)}")
+        if not due_date:
             return None
+        try:
+            day = datetime.strptime(str(due_date)[:10], "%Y-%m-%d").replace(
+                tzinfo=_LOCAL_TZ)
+        except ValueError:
+            return None
+
+        span = timedelta(days=_EXISTS_SPAN_DAYS)
+        payload = {
+            "status": [0, 2],
+            "projectIds": [project_id],
+            "startDate": (day - span).strftime(_TS_FORMAT),
+            "endDate": (day + span).replace(
+                hour=23, minute=59, second=59).strftime(_TS_FORMAT),
+        }
+
+        try:
+            tasks = self._request("POST", "/task/filter", json=payload)
         except Exception as e:
             logger.warning(f"确认任务是否存在失败，按「不确定」处理：{str(e)}")
             return None
+
+        if not isinstance(tasks, list):
+            logger.warning("确认任务是否存在失败（返回格式异常），按「不确定」处理")
+            return None
+        if len(tasks) >= _FILTER_LIMIT:
+            logger.warning(
+                f"该时间窗内任务过多（{len(tasks)} 条），无法确认任务 {task_id} 是否已删除")
+            return None
+        return any(task.get("id") == task_id for task in tasks)

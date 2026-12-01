@@ -813,9 +813,20 @@ class SyncV2:
     # ------------------------------------------------------------------
     # 孤儿任务
     # ------------------------------------------------------------------
+    @staticmethod
+    def _due_of(todo, link):
+        """取任务的日期：优先设备侧，退化到基线快照（用于确认删除时界定窗口）"""
+        due = todo.get("dueDate")
+        if due:
+            return due
+        baseline = (link or {}).get("baseline") or {}
+        due = baseline.get("due")
+        if isinstance(due, (list, tuple)) and due:
+            return due[0]
+        return None
+
     def _handle_missing_dida(self, todo, dida_id):
         title = todo.get("title")
-        self.stats.orphan += 1
 
         # 开了删除传播才去确认「是不是真被删了」：filter 有 200 条上限，
         # 单看「本轮没返回」不足以下结论，误判会直接删掉用户的待办。
@@ -823,13 +834,18 @@ class SyncV2:
         if self.sync_deletions and link:
             project_id = (self.state.seen.get(dida_id)
                           or self.config.DIDA_PROJECT_ID)
-            exists = self.dida_api.task_exists(project_id, dida_id)
+            exists = self.dida_api.task_exists(
+                project_id, dida_id, self._due_of(todo, link))
             if exists is False:
+                # 已确认删除并处理完，不算「待确认」
                 self._handle_dida_deletion(todo, dida_id, link)
                 return
             if exists is None:
-                self._warn(title, "无法确认 DIDA 任务是否已删除（查询失败），保持原状")
+                self.stats.orphan += 1
+                self._warn(title, "无法确认 DIDA 任务是否已删除（缺少日期或查询失败），保持原状")
                 return
+
+        self.stats.orphan += 1
 
         if self.state.has_seen(dida_id):
             self._info(

@@ -1087,7 +1087,7 @@ def _make_v2_fakes(dida_tasks, zectrix_todos):
             self.tasks = [t for t in self.tasks if t.get("id") != task_id]
             return {"success": True}
 
-        def task_exists(self, project_id, task_id):
+        def task_exists(self, project_id, task_id, due_date=None):
             if self.exists_answer == "true":
                 return True
             if self.exists_answer == "false":
@@ -1765,6 +1765,50 @@ def test_window_segments_when_query_capped():
     return True
 
 
+def test_task_exists_uses_filter_not_get():
+    """确认删除必须用 filter 精确查：GET 对已删任务仍返回 200"""
+    from src.zectrix_sync.dida_api import DidaAPI
+
+    api = DidaAPI.__new__(DidaAPI)   # 绕过构造函数，避免真实网络
+    calls = []
+
+    def fake_request(method, path, **kwargs):
+        calls.append((method, path, kwargs.get("json")))
+        return [{"id": "t1", "dueDate": "2026-12-15T16:00:00.000+0000"}]
+
+    api._request = fake_request
+    assert api.task_exists("p1", "t1", "2026-12-16") is True
+    method, path, payload = calls[0]
+    assert (method, path) == ("POST", "/task/filter"), (method, path)
+    assert payload["projectIds"] == ["p1"], payload
+    assert payload["status"] == [0, 2], "完成态任务也要能查到"
+    assert payload["startDate"].startswith("2026-12-14"), payload
+    assert payload["endDate"].startswith("2026-12-18"), payload
+
+    # 已删任务不会出现在 filter 结果里 → False
+    api._request = lambda *a, **k: []
+    assert api.task_exists("p1", "t1", "2026-12-16") is False
+
+    # 没有日期：无法界定窗口，必须回 None 且不发请求（调用方保持原状）
+    calls.clear()
+    api._request = fake_request
+    assert api.task_exists("p1", "t1") is None
+    assert api.task_exists("p1", "t1", "") is None
+    assert calls == [], f"无日期不该发请求: {calls}"
+
+    # 窗口内触顶 200 条：无法确认，返回 None
+    api._request = lambda *a, **k: [{"id": f"x{i}"} for i in range(200)]
+    assert api.task_exists("p1", "t1", "2026-12-16") is None
+
+    # 查询异常：返回 None，绝不能当成「已删除」
+    def boom(*a, **k):
+        raise RuntimeError("network down")
+
+    api._request = boom
+    assert api.task_exists("p1", "t1", "2026-12-16") is None
+    return True
+
+
 def main():
     """运行所有测试"""
     logger.info("开始测试...")
@@ -1847,7 +1891,10 @@ def main():
     window_skip_test = test_out_of_scope_todo_not_pushed()
     window_segment_test = test_window_segments_when_query_capped()
 
-    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test and all_day_test and timed_task_test and repeat_rule_test and merge_test and v2_pull_test and v2_dry_run_test and v2_conflict_test and v2_bootstrap_test and v2_due_baseline_test and no_dup_test and corrupt_state_test and conflict_note_test and deletion_off_test and deletion_z2d_test and deletion_keep_test and deletion_d2z_test and window_bounds_test and window_query_test and window_skip_test and window_segment_test:
+    # 删除确认必须走 filter（GET 对已删任务仍返回 200）
+    task_exists_test = test_task_exists_uses_filter_not_get()
+
+    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test and all_day_test and timed_task_test and repeat_rule_test and merge_test and v2_pull_test and v2_dry_run_test and v2_conflict_test and v2_bootstrap_test and v2_due_baseline_test and no_dup_test and corrupt_state_test and conflict_note_test and deletion_off_test and deletion_z2d_test and deletion_keep_test and deletion_d2z_test and window_bounds_test and window_query_test and window_skip_test and window_segment_test and task_exists_test:
         logger.info("所有测试通过！")
     else:
         logger.error("测试失败！")
