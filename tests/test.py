@@ -1585,7 +1585,7 @@ def test_deletion_dida_to_zectrix_requires_confirmation():
 def test_window_bounds_and_slices():
     """默认配置下窗口是「往前 366 天 ~ 往后 365 天」，按月切分边界正确"""
     from datetime import datetime, timedelta, timezone
-    from src.zectrix_sync.syncer_v2 import compute_window, month_slices
+    from src.zectrix_sync.syncer_v2 import compute_window
 
     tz = timezone(timedelta(hours=8))
     now = datetime(2026, 12, 1, 12, 0, tzinfo=tz)
@@ -1596,14 +1596,10 @@ def test_window_bounds_and_slices():
     # 两个方向都关掉 → 不限窗口
     assert compute_window(0, 0, now=now) is None
 
-    pieces = month_slices(start, end)
-    assert pieces[0][0].strftime("%Y-%m-%d") == "2025-11-30", pieces[0]
-    assert pieces[0][1].strftime("%Y-%m-%d %H:%M:%S") == "2025-11-30 23:59:59"
-    assert pieces[-1][1].strftime("%Y-%m-%d %H:%M:%S") == "2027-12-01 23:59:59"
-    assert pieces[-1][0].strftime("%Y-%m-%d") == "2027-12-01"
-    # 相邻分段首尾相接，不重叠也不留空隙
-    for left, right in zip(pieces, pieces[1:]):
-        assert right[0] == left[1] + timedelta(seconds=1), (left, right)
+    # 只开后向窗口也合法（往前看，不设未来上限）
+    start, end = compute_window(30, 0, now=now)
+    assert start.strftime("%Y-%m-%d") == "2026-11-01", start
+    assert end.strftime("%Y-%m-%d") == "2026-12-01", end
     return True
 
 
@@ -1697,17 +1693,17 @@ def test_out_of_window_todo_not_pushed():
 
 
 def test_window_segments_when_query_capped():
-    """窗口查询触顶 200 条时按月分段补拉，未触顶则不多发请求"""
+    """窗口查询触顶 200 条时二分补拉；未触顶则不多发请求"""
     from datetime import datetime, timedelta, timezone
-    from src.zectrix_sync.syncer_v2 import month_slices
 
     tz = timezone(timedelta(hours=8))
     start = datetime(2025, 11, 30, tzinfo=tz)
     end = datetime(2027, 12, 1, 23, 59, 59, tzinfo=tz)
-    pieces = month_slices(start, end)
     calls = []
 
     class CappedFake:
+        """跨度 >= 300 天的区间都触顶，模拟「两年内塞满 200+ 条」"""
+
         def get_tasks(self, status=0, project_ids=None,
                       start_date=None, end_date=None):
             calls.append(start_date)
@@ -1715,12 +1711,11 @@ def test_window_segments_when_query_capped():
                 return [{"id": "undated_1", "title": "无日期", "status": status}]
             s = datetime.strptime(start_date, "%Y-%m-%dT%H:%M:%S%z")
             e = datetime.strptime(end_date, "%Y-%m-%dT%H:%M:%S%z")
-            if (e - s).days > 40:
-                # 整窗查询模拟触顶
+            if (e - s).days >= 300:
                 return [{"id": f"full{i}", "title": "满",
                          "status": status} for i in range(200)]
-            return [{"id": "m" + s.strftime("%Y%m"), "title": "月",
-                     "status": status}]
+            return [{"id": f"leaf{s:%Y%m%d}", "title": "叶", "status": status},
+                    {"id": f"leaf2_{s:%Y%m%d}", "title": "叶", "status": status}]
 
     class WindowConfig(V2Config):
         sync_window_back_days = 366
@@ -1731,10 +1726,12 @@ def test_window_segments_when_query_capped():
     service.bounds = (start, end)
     tasks = service._fetch_dida(0)
 
-    assert len(calls) == 1 + len(pieces) + 1,         f"触顶后应按月补拉再补无日期，实际请求数 {len(calls)}"
-    assert len(tasks) == 200 + len(pieces) + 1,         f"分段结果未合并: {len(tasks)}"
+    # 整窗(1) → 2 个半年(2) → 4 个季度(4)，季度不触顶后停止，最后 1 次无日期补查
+    assert len(calls) == 1 + 2 + 4 + 1, f"二分补拉次数不符预期: {len(calls)}"
+    assert len(tasks) == 200 + 4 * 2 + 1, f"分段结果未合并: {len(tasks)}"
+    assert calls[-1] is None, "最后一次应是无日期补查"
 
-    # 未触顶时不发分段请求
+    # 未触顶时不发补拉请求
     calls.clear()
 
     class SmallFake:
@@ -1748,7 +1745,7 @@ def test_window_segments_when_query_capped():
     service = SyncV2(SmallFake(), None, WindowConfig(), None)
     service.bounds = (start, end)
     assert len(service._fetch_dida(0)) == 1
-    assert len(calls) == 2, f"未触顶不该分段: {calls}"
+    assert len(calls) == 2, f"未触顶不该补拉: {calls}"
     return True
 
 

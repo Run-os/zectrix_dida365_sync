@@ -54,17 +54,8 @@ def compute_window(back_days, forward_days, now=None):
     return start, end
 
 
-def month_slices(start, end):
-    """把 [start, end] 按自然月切开，首尾两段可能不完整"""
-    pieces = []
-    cursor = start
-    while cursor <= end:
-        next_month = datetime(cursor.year + (cursor.month == 12),
-                              cursor.month % 12 + 1, 1, tzinfo=_LOCAL_TZ)
-        piece_end = min(next_month - timedelta(seconds=1), end)
-        pieces.append((cursor, piece_end))
-        cursor = piece_end + timedelta(seconds=1)
-    return pieces
+# 二分补拉的最小时间片：细到这个粒度还触顶就只能告警，不再继续切
+_MIN_SLICE = timedelta(hours=1)
 
 
 def build_description(content, dida_id):
@@ -253,33 +244,55 @@ class SyncV2:
         return list(merged.values()), capped
 
     def _fill_slices(self, status, tasks, capped):
-        """窗口查询触顶 200 条时，按月分段补拉，把窗口内的任务补全"""
+        """窗口查询触顶 200 条时，二分时间区间补拉，直到每段都不触顶
+
+        不按自然月切：任务分布通常集中在最近几个月，二分能自适应，
+        总量几百条时通常 3~5 次请求就收敛（按月切固定要 25 次以上）。
+        """
         if not capped:
             return tasks
 
         limit = int(getattr(self.config, "sync_window_max_queries", 30) or 30)
-        pieces = month_slices(*self.bounds)[:limit]
         merged = {t.get("id"): t for t in tasks if t.get("id")}
         before = len(merged)
-        still_capped = False
+        pending = [tuple(self.bounds)]
+        queried = 0
+        give_up = False
 
-        for piece_start, piece_end in pieces:
-            part, piece_capped = self._query(
-                status, _fmt_ts(piece_start), _fmt_ts(piece_end))
-            if part is None:
-                return None
-            if piece_capped:
-                still_capped = True
-            for task in part:
-                if task.get("id"):
-                    merged[task["id"]] = task
+        while pending and queried < limit:
+            piece_start, piece_end = pending.pop(0)
+            span = piece_end - piece_start
+            if span < _MIN_SLICE:
+                # 已经细到小时级还触顶，再切也没意义
+                give_up = True
+                continue
+
+            middle = piece_start + span / 2
+            for half in ((piece_start, middle),
+                         (middle + timedelta(seconds=1), piece_end)):
+                if half[0] > half[1]:
+                    continue
+                part, half_capped = self._query(
+                    status, _fmt_ts(half[0]), _fmt_ts(half[1]))
+                if part is None:
+                    return None
+                queried += 1
+                if half_capped:
+                    pending.append(half)
+                for task in part:
+                    if task.get("id"):
+                        merged[task["id"]] = task
+
+        if pending:
+            give_up = True
 
         logger.info(
-            f"   触顶 {_FILTER_LIMIT} 条，按 {len(pieces)} 个自然月分段补拉："
+            f"   触顶 {_FILTER_LIMIT} 条，二分补拉 {queried} 次："
             f"{before} → {len(merged)} 条")
-        if still_capped:
+        if give_up:
             logger.warning(
-                f"   仍有单月触顶 {_FILTER_LIMIT} 条，该月可能有任务未取到")
+                f"   仍有时间片触顶 {_FILTER_LIMIT} 条（已达补拉上限或已到小时级），"
+                f"可能有任务未取到")
         return list(merged.values())
 
     def _fetch_undated(self, status):
