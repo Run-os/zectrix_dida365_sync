@@ -93,6 +93,19 @@ python main.py
 
 程序启动后会执行一次同步，完成后退出。
 
+命令行参数（覆盖 `.env` 里的对应开关）：
+
+```bash
+python main.py --dry-run          # 只看会做什么，不写远端、不改状态
+python main.py --resync           # 备份旧状态后重建基线（以 DIDA365 为准对齐一次）
+python main.py --only-completed   # 本次临时同步已完成任务
+python main.py --deletions        # 本次临时开启删除传播
+python main.py -v                 # DEBUG 日志
+```
+
+同一时刻只允许一个实例运行：进程通过 `data/.sync.lock` 互斥，拿不到锁会打印
+`已有同步实例在运行（PID …），本次跳过` 并以退出码 0 结束（不算失败）。
+
 ## 验证脚本
 
 ```bash
