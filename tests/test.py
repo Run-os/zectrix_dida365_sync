@@ -1149,6 +1149,8 @@ class V2Config:
     sync_window_back_days = 0
     sync_window_forward_days = 0
     sync_window_max_queries = 30
+    # 无日期任务默认不同步（另有专门用例覆盖打开的情况）
+    sync_undated = False
     sync_deletions = False
 
 
@@ -1603,8 +1605,8 @@ def test_window_bounds_and_slices():
     return True
 
 
-def test_window_pushed_to_query_and_undated_kept():
-    """窗口条件下发给 filter；无日期任务靠一次无窗口查询补回来"""
+def test_window_pushed_to_query():
+    """窗口条件下发给 filter；无日期任务默认不拉，开关打开才补查"""
     from datetime import datetime, timedelta, timezone
 
     tz = timezone(timedelta(hours=8))
@@ -1633,16 +1635,27 @@ def test_window_pushed_to_query_and_undated_kept():
     service.bounds = (datetime(2025, 11, 30, tzinfo=tz),
                       datetime(2027, 12, 1, 23, 59, 59, tzinfo=tz))
 
+    # 默认：只发窗口查询，无日期任务不进来
     tasks = service._fetch_dida(0)
-    ids = {t.get("id") for t in tasks}
-    assert ids == {"in_1", "undated_1"}, f"无日期任务被窗口漏掉了: {ids}"
-
-    assert len(calls) == 2, f"应只发窗口查询 + 无日期补查两次: {calls}"
+    assert {t.get("id") for t in tasks} == {"in_1"}, tasks
+    assert len(calls) == 1, f"无日期默认不同步，不该再发补查: {calls}"
     assert calls[0][1:] == ("2025-11-30T00:00:00+0800",
                             "2027-12-01T23:59:59+0800"), calls[0]
-    assert calls[1][1] is None, f"无日期补查不应带窗口条件: {calls[1]}"
 
-    # 关掉窗口时退回一次全量查询
+    # 打开 SYNC_UNDATED 后补一次无窗口查询，把无日期任务捡回来
+    calls.clear()
+
+    class UndatedConfig(WindowConfig):
+        sync_undated = True
+
+    service = SyncV2(FakeDida(), None, UndatedConfig(), None)
+    service.bounds = (datetime(2025, 11, 30, tzinfo=tz),
+                      datetime(2027, 12, 1, 23, 59, 59, tzinfo=tz))
+    tasks = service._fetch_dida(0)
+    assert {t.get("id") for t in tasks} == {"in_1", "undated_1"}, tasks
+    assert len(calls) == 2 and calls[1][1] is None, calls
+
+    # 关掉窗口时退回一次全量查询（无日期自然也包含在内）
     calls.clear()
 
     class NoWindowConfig(V2Config):
@@ -1655,8 +1668,8 @@ def test_window_pushed_to_query_and_undated_kept():
     return True
 
 
-def test_out_of_window_todo_not_pushed():
-    """设备侧超出时间窗的待办不再推到滴答，且不计入待确认"""
+def test_out_of_scope_todo_not_pushed():
+    """日期超窗 / 无日期的设备侧待办都不推到滴答，也不计入待确认"""
     original, tmp_path = _use_temp_state_file()
     try:
         from datetime import datetime, timedelta, timezone
@@ -1670,7 +1683,9 @@ def test_out_of_window_todo_not_pushed():
         dida_api, zectrix_api = _make_v2_fakes([], [
             {"id": 1, "title": "两年前的老任务", "description": "",
              "completed": False, "priority": 0, "dueDate": "2020-01-01"},
-            {"id": 2, "title": "近期任务", "description": "",
+            {"id": 2, "title": "无日期任务", "description": "",
+             "completed": False, "priority": 0},
+            {"id": 3, "title": "近期任务", "description": "",
              "completed": False, "priority": 0, "dueDate": "2026-06-01"},
         ])
         zectrix_api.created.clear()
@@ -1684,9 +1699,9 @@ def test_out_of_window_todo_not_pushed():
         stats = service.run()
 
         titles = [p.get("title") for p in dida_api.created]
-        assert titles == ["近期任务"], f"窗口外任务被推到了滴答: {titles}"
-        assert stats.out_of_window == 1, f"窗口外计数错误: {stats.out_of_window}"
-        assert stats.orphan == 0, "窗口外不该算成待确认"
+        assert titles == ["近期任务"], f"范围外的任务被推到了滴答: {titles}"
+        assert stats.out_of_scope == 2, f"范围外计数错误: {stats.out_of_scope}"
+        assert stats.orphan == 0, "范围外不该算成待确认"
         return True
     finally:
         _restore_state_file(original, tmp_path)
@@ -1726,10 +1741,11 @@ def test_window_segments_when_query_capped():
     service.bounds = (start, end)
     tasks = service._fetch_dida(0)
 
-    # 整窗(1) → 2 个半年(2) → 4 个季度(4)，季度不触顶后停止，最后 1 次无日期补查
-    assert len(calls) == 1 + 2 + 4 + 1, f"二分补拉次数不符预期: {len(calls)}"
-    assert len(tasks) == 200 + 4 * 2 + 1, f"分段结果未合并: {len(tasks)}"
-    assert calls[-1] is None, "最后一次应是无日期补查"
+    # 整窗(1) → 2 个半年(2) → 4 个季度(4)，季度不触顶后停止
+    # （无日期任务默认不同步，所以不再有末尾那次无窗口补查）
+    assert len(calls) == 1 + 2 + 4, f"二分补拉次数不符预期: {len(calls)}"
+    assert len(tasks) == 200 + 4 * 2, f"分段结果未合并: {len(tasks)}"
+    assert calls[-1] is not None, "不该再发无窗口补查"
 
     # 未触顶时不发补拉请求
     calls.clear()
@@ -1745,7 +1761,7 @@ def test_window_segments_when_query_capped():
     service = SyncV2(SmallFake(), None, WindowConfig(), None)
     service.bounds = (start, end)
     assert len(service._fetch_dida(0)) == 1
-    assert len(calls) == 2, f"未触顶不该补拉: {calls}"
+    assert len(calls) == 1, f"未触顶不该补拉: {calls}"
     return True
 
 
@@ -1827,8 +1843,8 @@ def main():
     # 已完成列表触顶时按月份窗口补拉
     # 同步时间窗：条件下发到查询、无日期补查、窗口外跳过、触顶分段
     window_bounds_test = test_window_bounds_and_slices()
-    window_query_test = test_window_pushed_to_query_and_undated_kept()
-    window_skip_test = test_out_of_window_todo_not_pushed()
+    window_query_test = test_window_pushed_to_query()
+    window_skip_test = test_out_of_scope_todo_not_pushed()
     window_segment_test = test_window_segments_when_query_capped()
 
     if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test and all_day_test and timed_task_test and repeat_rule_test and merge_test and v2_pull_test and v2_dry_run_test and v2_conflict_test and v2_bootstrap_test and v2_due_baseline_test and no_dup_test and corrupt_state_test and conflict_note_test and deletion_off_test and deletion_z2d_test and deletion_keep_test and deletion_d2z_test and window_bounds_test and window_query_test and window_skip_test and window_segment_test:

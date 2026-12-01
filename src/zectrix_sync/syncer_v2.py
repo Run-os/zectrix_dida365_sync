@@ -77,6 +77,8 @@ class SyncV2:
         self.prefer = str(getattr(config, "conflict_prefer", "dida") or "dida")
         self.sync_deletions = bool(getattr(config, "sync_deletions", False))
         self._orphan_completed = 0
+        # 无日期任务是否纳入同步（默认不纳入，见 _todo_in_scope 说明）
+        self.include_undated = bool(getattr(config, "sync_undated", False))
         # 同步时间窗，整轮固定不变（跨零点运行时也不会中途换窗口）
         self.bounds = compute_window(
             getattr(config, "sync_window_back_days", 0),
@@ -181,9 +183,10 @@ class SyncV2:
 
         窗口开启时：
         1. 窗口查询：把 startDate/endDate 直接交给 filter，只取窗口内任务；
-           单次最多 200 条，触顶时按月分段补拉；
-        2. 无日期补查：实测日期窗口会排除没有 dueDate 的任务，这类任务必须
-           补回来，否则新建的无日期待办永远到不了另一端。
+           单次最多 200 条，触顶时二分补拉；
+        2. 无日期任务默认**不同步**（日期窗口本来就会把它们排除），
+           这类任务没有时间基准，放开就等于把账号历史全量拉进来。
+           需要时用 SYNC_UNDATED=true 打开，会额外补一次无窗口查询。
 
         窗口关闭（两个方向都为 0）时退回「一次全量查询」的旧行为。
         """
@@ -199,6 +202,9 @@ class SyncV2:
         tasks = self._fill_slices(status, tasks, capped)
         if tasks is None:
             return None
+
+        if not self.include_undated:
+            return tasks
 
         undated = self._fetch_undated(status)
         if undated is None:
@@ -306,21 +312,22 @@ class SyncV2:
                 f"   无日期补查触顶 {_FILTER_LIMIT} 条，无日期任务可能取不全")
         return undated
 
-    def _todo_in_window(self, todo):
-        """设备侧待办是否落在同步时间窗内
+    def _todo_in_scope(self, todo):
+        """设备侧待办是否在同步范围内
 
-        没有 dueDate 的待办无法判断日期，一律视为在窗内：宁可多同步，
-        也不能因为「没日期」就把它静默丢掉。
+        没有 dueDate 的待办默认**不同步**（无法用时间窗界定范围）；
+        `SYNC_UNDATED=true` 时才纳入。窗口整体关闭时退回旧行为，全部纳入。
         """
         if self.bounds is None:
             return True
 
         due_date = todo.get("dueDate")
         if not due_date:
-            return True
+            return self.include_undated
         try:
             day = datetime.strptime(str(due_date)[:10], "%Y-%m-%d")
         except ValueError:
+            # 解析不了就不拦，宁可同步也不要静默丢
             return True
 
         start, end = self.bounds
@@ -420,18 +427,18 @@ class SyncV2:
             if todo.get("completed"):
                 # 完成态的孤儿没有可联动的东西，静默跳过
                 continue
-            if not self._todo_in_window(todo):
-                # 待办本身就在同步时间窗之外，属于「不管」的范围，
-                # 不能算成待确认，否则每轮都会刷警告
-                self.stats.out_of_window += 1
+            if not self._todo_in_scope(todo):
+                # 待办不在同步范围内（日期超窗 / 无日期），属于「不管」的
+                # 范围，不能算成待确认，否则每轮都会刷警告
+                self.stats.out_of_scope += 1
                 continue
             self._handle_missing_dida(todo, dida_id)
 
         for todo in unmarked_todos:
             if not self.config.sync_completed and todo.get("completed"):
                 continue
-            if not self._todo_in_window(todo):
-                self.stats.out_of_window += 1
+            if not self._todo_in_scope(todo):
+                self.stats.out_of_scope += 1
                 continue
             self._create_dida_task(todo)
 

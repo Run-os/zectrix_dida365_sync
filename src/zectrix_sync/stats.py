@@ -15,8 +15,8 @@ class SyncStats:
     orphan: int = 0
     conflicts: int = 0
     failed: int = 0
-    # 落在同步时间窗之外、被主动跳过的设备侧待办
-    out_of_window: int = 0
+    # 不在同步范围内（超出时间窗 / 无日期）被主动跳过的设备侧待办
+    out_of_scope: int = 0
     # DRY-RUN 下被拦下的写操作数（此时两端数据实际未变）
     planned: int = 0
 
@@ -39,7 +39,7 @@ class SyncStats:
             f"删除 Zectrix {self.deleted_zectrix}",
             f"删除 DIDA365 {self.deleted_dida}",
             f"跳过 {self.skipped}",
-            f"窗口外 {self.out_of_window}",
+            f"范围外 {self.out_of_scope}",
             f"待确认 {self.orphan}",
             f"冲突 {self.conflicts}",
             f"失败 {self.failed}",
@@ -53,7 +53,7 @@ class SyncStats:
                     f"跳过 {self.skipped} 项")
         if not (self.changed or self.orphan or self.conflicts or self.failed):
             text = f"无变更，跳过 {self.skipped} 项"
-            if self.out_of_window:
-                text += f"，窗口外 {self.out_of_window} 项"
+            if self.out_of_scope:
+                text += f"，范围外 {self.out_of_scope} 项"
             return text
         return self.as_text()

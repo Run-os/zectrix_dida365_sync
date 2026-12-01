@@ -86,8 +86,12 @@ class Config:
         # 额外用一次无窗口查询补回来（见 syncer_v2._fetch_undated）。
         self.sync_window_back_days = _int_env("SYNC_WINDOW_BACK_DAYS", 366)
         self.sync_window_forward_days = _int_env("SYNC_WINDOW_FORWARD_DAYS", 365)
-        # 窗口内单次查询最多 200 条；触顶时按月分段补拉，这里限制最多分几段
+        # 窗口内单次查询最多 200 条；触顶时二分补拉，这里限制最多查几次
         self.sync_window_max_queries = _int_env("SYNC_WINDOW_MAX_QUERIES", 30)
+        # 是否同步「没有日期」的任务。默认不同步：这类任务无法用时间窗界定范围，
+        # 放开就会把账号里的历史无日期任务全部拉进来，「只同步近两年」随之失效。
+        self.sync_undated = os.getenv(
+            "SYNC_UNDATED", "false").lower() == "true"
 
         # 同步引擎：v1 已移除，现在固定为 v2 基线三路合并。
         # 保留 SYNC_ENGINE 的读取只为提示老配置失效，不影响行为。
