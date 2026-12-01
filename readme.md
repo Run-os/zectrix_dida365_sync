@@ -62,6 +62,7 @@ pip install -r requirements.txt
 | AUTO_COMPLETE_MISSING | 否 | false                        | DIDA 侧找不到对应任务时是否自动把 Zectrix 任务标完成 |
 | MAX_AUTO_COMPLETE | 否 | 3                                | 单轮自动完成的上限，防止误标雪崩 |
 | MAP_REPEAT_TO_ZECTRIX | 否 | false                        | 是否把 DIDA 的重复规则映射成 Zectrix 的 repeatType |
+| SYNC_DELETIONS  | 否   | false                             | 是否传播删除（一端删除则删另一端；改动方胜） |
 | DRY_RUN         | 否   | false                             | 只打印动作，不写远端、不落盘（预览用） |
 | CONFLICT_PREFER | 否   | dida                              | 两端同时改了同一字段时以哪端为准 |
 

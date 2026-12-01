@@ -10,6 +10,7 @@ class SyncStats:
     updated_dida: int = 0
     completed_linked: int = 0
     deleted_zectrix: int = 0
+    deleted_dida: int = 0
     skipped: int = 0
     orphan: int = 0
     conflicts: int = 0
@@ -22,7 +23,8 @@ class SyncStats:
         """真正改变了两端数据的任务数（不含跳过/待确认/冲突）"""
         return (self.created_zectrix + self.created_dida
                 + self.updated_zectrix + self.updated_dida
-                + self.completed_linked + self.deleted_zectrix)
+                + self.completed_linked + self.deleted_zectrix
+                + self.deleted_dida)
 
     def as_text(self):
         """完整明细，含 0 值项，便于排查时逐项核对"""
@@ -33,6 +35,7 @@ class SyncStats:
             f"更新 DIDA365 {self.updated_dida}",
             f"完成联动 {self.completed_linked}",
             f"删除 Zectrix {self.deleted_zectrix}",
+            f"删除 DIDA365 {self.deleted_dida}",
             f"跳过 {self.skipped}",
             f"待确认 {self.orphan}",
             f"冲突 {self.conflicts}",

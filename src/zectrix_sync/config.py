@@ -65,6 +65,12 @@ class Config:
         self.map_repeat_to_zectrix = os.getenv(
             "MAP_REPEAT_TO_ZECTRIX", "false").lower() == "true"
 
+        # 是否传播删除。默认关闭：删除不可逆，宁可两端各自保留。
+        # 开启后：一端删除且另一端自上次同步没再改过 → 同步删除另一端；
+        # 一端删除但另一端改过 → 保留改动方（并告警），不删。
+        self.sync_deletions = os.getenv(
+            "SYNC_DELETIONS", "false").lower() == "true"
+
         # 同步引擎：v1 已移除，现在固定为 v2 基线三路合并。
         # 保留 SYNC_ENGINE 的读取只为提示老配置失效，不影响行为。
         legacy_engine = str(os.getenv("SYNC_ENGINE", "")).strip().lower()

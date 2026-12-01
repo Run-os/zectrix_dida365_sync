@@ -1065,6 +1065,9 @@ def _make_v2_fakes(dida_tasks, zectrix_todos):
             self.updated = []
             self.completed = []
             self.created = []
+            self.deleted = []
+            # auto / true / false / unknown —— 控制 task_exists 的返回
+            self.exists_answer = "auto"
 
         def get_tasks(self, status=0, project_ids=None):
             return [t for t in self.tasks if t.get("status", 0) == status]
@@ -1076,6 +1079,20 @@ def _make_v2_fakes(dida_tasks, zectrix_todos):
         def complete_task(self, project_id, task_id):
             self.completed.append(task_id)
             return {"success": True}
+
+        def delete_task(self, project_id, task_id):
+            self.deleted.append(task_id)
+            self.tasks = [t for t in self.tasks if t.get("id") != task_id]
+            return {"success": True}
+
+        def task_exists(self, project_id, task_id):
+            if self.exists_answer == "true":
+                return True
+            if self.exists_answer == "false":
+                return False
+            if self.exists_answer == "unknown":
+                return None
+            return any(t.get("id") == task_id for t in self.tasks)
 
         def create_task(self, task_data):
             self.created.append(dict(task_data))
@@ -1126,6 +1143,11 @@ class V2Config:
     conflict_prefer = "dida"
     map_repeat_to_zectrix = False
     auto_complete_missing = False
+    sync_deletions = False
+
+
+class DeletionConfig(V2Config):
+    sync_deletions = True
 
 
 def test_merge_snapshots_three_way():
@@ -1426,6 +1448,134 @@ def test_conflict_keeps_loser_in_content():
         _restore_state_file(original, tmp_path)
 
 
+def test_deletion_off_by_default():
+    """默认不传播删除：设备侧删了，DIDA 任务不该被动"""
+    original, tmp_path = _use_temp_state_file()
+    try:
+        _write_state(tmp_path, {
+            "version": 3,
+            "seen_dida_ids": {"d1": "project_1"},
+            "links": {"d1": {"zectrix_id": "z1", "baseline": {
+                "title": "会被重建成待办", "content": "", "due": None,
+                "priority": 0, "completed": False}}},
+        })
+
+        dida_api, zectrix_api = _make_v2_fakes(
+            [{"id": "d1", "projectId": "project_1",
+              "title": "会被重建成待办", "content": "", "status": 0,
+              "priority": 0, "kind": "TEXT"}],
+            [],
+        )
+
+        sync_manager = SyncManager(dida_api, zectrix_api, V2Config())
+        assert sync_manager.sync() is True
+        assert dida_api.deleted == [], "关闭时不该删 DIDA 任务"
+        assert len(zectrix_api.created) == 1, "关闭时应保持旧行为：重新建成待办"
+        return True
+    finally:
+        _restore_state_file(original, tmp_path)
+
+
+def test_deletion_zectrix_to_dida():
+    """开启删除传播：设备侧删了且 DIDA 没改过 -> 删 DIDA"""
+    original, tmp_path = _use_temp_state_file()
+    try:
+        _write_state(tmp_path, {
+            "version": 3,
+            "seen_dida_ids": {"d1": "project_1"},
+            "links": {"d1": {"zectrix_id": "z1", "baseline": {
+                "title": "要删的任务", "content": "", "due": None,
+                "priority": 0, "completed": False}}},
+        })
+
+        dida_api, zectrix_api = _make_v2_fakes(
+            [{"id": "d1", "projectId": "project_1", "title": "要删的任务",
+              "content": "", "status": 0, "priority": 0, "kind": "TEXT"}],
+            [],
+        )
+
+        sync_manager = SyncManager(dida_api, zectrix_api, DeletionConfig())
+        assert sync_manager.sync() is True
+        assert dida_api.deleted == ["d1"], f"未删除 DIDA 任务: {dida_api.deleted}"
+        assert sync_manager.stats.deleted_dida == 1
+        assert not sync_manager.state.get_link("d1"), "删除后应丢弃关联"
+
+        with open(tmp_path, encoding="utf-8") as f:
+            assert "d1" not in (json.load(f).get("links") or {})
+        return True
+    finally:
+        _restore_state_file(original, tmp_path)
+
+
+def test_deletion_keeps_changed_side():
+    """一端删除、另一端改过：改动方胜，不删"""
+    original, tmp_path = _use_temp_state_file()
+    try:
+        _write_state(tmp_path, {
+            "version": 3,
+            "seen_dida_ids": {"d1": "project_1"},
+            "links": {"d1": {"zectrix_id": "z1", "baseline": {
+                "title": "旧标题", "content": "", "due": None,
+                "priority": 0, "completed": False}}},
+        })
+
+        dida_api, zectrix_api = _make_v2_fakes(
+            [{"id": "d1", "projectId": "project_1", "title": "DIDA改过",
+              "content": "", "status": 0, "priority": 0, "kind": "TEXT"}],
+            [],
+        )
+
+        sync_manager = SyncManager(dida_api, zectrix_api, DeletionConfig())
+        assert sync_manager.sync() is True
+        assert dida_api.deleted == [], "DIDA 侧改过就不该删"
+        titles = [p.get("title") for p in zectrix_api.created]
+        assert titles == ["DIDA改过"], f"应以改动方为准重建: {titles}"
+        return True
+    finally:
+        _restore_state_file(original, tmp_path)
+
+
+def test_deletion_dida_to_zectrix_requires_confirmation():
+    """DIDA 侧找不到任务时，必须按 id 确认已成 404 才删设备侧"""
+    original, tmp_path = _use_temp_state_file()
+    try:
+        def build(exists_answer):
+            _write_state(tmp_path, {
+                "version": 3,
+                "seen_dida_ids": {"d1": "project_1"},
+                "links": {"d1": {"zectrix_id": "z1", "baseline": {
+                    "title": "滴答删掉了", "content": "", "due": None,
+                    "priority": 0, "completed": False}}},
+            })
+            dida_api, zectrix_api = _make_v2_fakes(
+                [],
+                [{"id": "z1", "title": "滴答删掉了",
+                  "description": "[DIDA365:d1]", "completed": False,
+                  "priority": 0, "dueDate": None, "dueTime": None}],
+            )
+            dida_api.exists_answer = exists_answer
+            return dida_api, zectrix_api
+
+        # 1) 确认已删除 -> 删设备侧待办
+        dida_api, zectrix_api = build("false")
+        assert SyncManager(dida_api, zectrix_api, DeletionConfig()).sync() is True
+        assert zectrix_api.deleted == ["z1"], \
+            f"应删除设备侧待办: {zectrix_api.deleted}"
+
+        # 2) 查询失败（无法判断）-> 保持原状
+        dida_api, zectrix_api = build("unknown")
+        assert SyncManager(dida_api, zectrix_api, DeletionConfig()).sync() is True
+        assert zectrix_api.deleted == [], "无法确认时不能删"
+
+        # 3) 任务还在（只是被 200 条上限挤出）-> 保持原状
+        dida_api, zectrix_api = build("true")
+        assert SyncManager(dida_api, zectrix_api, DeletionConfig()).sync() is True
+        assert zectrix_api.deleted == [], "任务还在时不能删"
+        return True
+    finally:
+        _restore_state_file(original, tmp_path)
+
+
 def main():
     """运行所有测试"""
     logger.info("开始测试...")
@@ -1495,7 +1645,13 @@ def main():
     # 冲突落败值要落进正文
     conflict_note_test = test_conflict_keeps_loser_in_content()
 
-    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test and all_day_test and timed_task_test and repeat_rule_test and merge_test and v2_pull_test and v2_dry_run_test and v2_conflict_test and v2_bootstrap_test and v2_due_baseline_test and no_dup_test and corrupt_state_test and conflict_note_test:
+    # 删除传播：默认关、设备删→滴答删、改方胜、滴答删需 404 确认
+    deletion_off_test = test_deletion_off_by_default()
+    deletion_z2d_test = test_deletion_zectrix_to_dida()
+    deletion_keep_test = test_deletion_keeps_changed_side()
+    deletion_d2z_test = test_deletion_dida_to_zectrix_requires_confirmation()
+
+    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test and all_day_test and timed_task_test and repeat_rule_test and merge_test and v2_pull_test and v2_dry_run_test and v2_conflict_test and v2_bootstrap_test and v2_due_baseline_test and no_dup_test and corrupt_state_test and conflict_note_test and deletion_off_test and deletion_z2d_test and deletion_keep_test and deletion_d2z_test:
         logger.info("所有测试通过！")
     else:
         logger.error("测试失败！")

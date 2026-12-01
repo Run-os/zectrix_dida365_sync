@@ -86,3 +86,33 @@ class DidaAPI:
         result = self._request(
             "POST", f"/project/{project_id}/task/{task_id}/complete")
         return result if result else {"success": True}
+
+    @handle_write_error
+    def delete_task(self, project_id, task_id):
+        """删除任务（非幂等，不重试）"""
+        self._request("DELETE", f"/project/{project_id}/task/{task_id}")
+        return {"success": True}
+
+    def task_exists(self, project_id, task_id):
+        """确认任务是否还存在
+
+        用来区分「用户删了」和「被 200 条上限挤出结果集」。删除是不可逆操作，
+        所以这里不做重试、也不把错误当成「不存在」：
+
+        Returns:
+            True  -> 任务还在（只是没出现在 filter 结果里）
+            False -> 服务端明确返回 404
+            None  -> 查询失败，无法判断（调用方必须保持原状）
+        """
+        try:
+            self._request("GET", f"/project/{project_id}/task/{task_id}")
+            return True
+        except requests.HTTPError as e:
+            response = getattr(e, "response", None)
+            if response is not None and response.status_code == 404:
+                return False
+            logger.warning(f"确认任务是否存在失败，按「不确定」处理：{str(e)}")
+            return None
+        except Exception as e:
+            logger.warning(f"确认任务是否存在失败，按「不确定」处理：{str(e)}")
+            return None

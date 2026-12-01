@@ -42,6 +42,7 @@ class SyncV2:
         self.stats = SyncStats()
         self.dry_run = bool(getattr(config, "dry_run", False))
         self.prefer = str(getattr(config, "conflict_prefer", "dida") or "dida")
+        self.sync_deletions = bool(getattr(config, "sync_deletions", False))
         self._orphan_completed = 0
 
     # ------------------------------------------------------------------
@@ -221,7 +222,16 @@ class SyncV2:
             todo = zectrix_by_marker.get(dida_id)
             if todo:
                 self._sync_pair(dida_id, task, todo)
-            elif not self.config.sync_completed and task.get("status") == 2:
+                continue
+
+            link = self.state.get_link(dida_id)
+            if self.sync_deletions and link:
+                # 这条 DIDA 任务有基线，但设备侧已经找不到对应待办：
+                # 大概率是用户在设备上删了，按删除传播处理（而不是重建回设备）
+                self._handle_zectrix_deletion(dida_id, task, link)
+                continue
+
+            if not self.config.sync_completed and task.get("status") == 2:
                 self.stats.skipped += 1
             else:
                 self._create_zectrix_todo(task)
@@ -257,6 +267,55 @@ class SyncV2:
         return "、".join(
             f"{cls._KIND_NAMES.get(kind, kind)} {count} 条"
             for kind, count in counter.items())
+
+    # ------------------------------------------------------------------
+    # 删除传播
+    # ------------------------------------------------------------------
+    def _handle_zectrix_deletion(self, dida_id, task, link):
+        """设备侧待办消失，而 DIDA 任务还在
+
+        Zectrix 的列表是完整的（没有分页上限），所以"找不到"可以当作删除；
+        但仍要判断 DIDA 侧有没有在这之后被改过 —— 改过就以改动方为准。
+        """
+        title = task.get("title")
+        baseline = link.get("baseline") or {}
+
+        if dida_snapshot(task) != baseline:
+            self._warn(title, "设备侧已删除，但 DIDA365 有改动，以 DIDA365 为准重建")
+            self.state.drop_link(dida_id)
+            self._create_zectrix_todo(task)
+            return
+
+        project_id = (self.state.seen.get(dida_id)
+                      or self.config.DIDA_PROJECT_ID)
+        self._info(title, "设备侧已删除，同步删除 DIDA365")
+        if self._write(
+                f"删除 DIDA 任务 {dida_id}",
+                lambda: self.dida_api.delete_task(project_id, dida_id)):
+            self.state.drop_link(dida_id)
+            self.stats.deleted_dida += 1
+        else:
+            self.stats.failed += 1
+
+    def _handle_dida_deletion(self, todo, dida_id, link):
+        """DIDA 任务确实被删了（已由按 id 查询确认），决定是否删设备侧"""
+        title = todo.get("title")
+        baseline = link.get("baseline") or {}
+
+        if zectrix_snapshot(todo) != baseline:
+            self._warn(title, "DIDA365 已删除，但设备侧有改动，以设备为准重建到滴答")
+            self.state.drop_link(dida_id)
+            self._create_dida_task(todo)
+            return
+
+        self._info(title, "DIDA365 已删除，同步删除设备侧待办")
+        if self._write(
+                f"删除 Zectrix 待办 {todo.get('id')}",
+                lambda: self.zectrix_api.delete_todo(todo.get("id"))):
+            self.state.drop_link(dida_id)
+            self.stats.deleted_zectrix += 1
+        else:
+            self.stats.failed += 1
 
     # ------------------------------------------------------------------
     # 一对一合并
@@ -572,6 +631,20 @@ class SyncV2:
     def _handle_missing_dida(self, todo, dida_id):
         title = todo.get("title")
         self.stats.orphan += 1
+
+        # 开了删除传播才去确认「是不是真被删了」：filter 有 200 条上限，
+        # 单看「本轮没返回」不足以下结论，误判会直接删掉用户的待办。
+        link = self.state.get_link(dida_id)
+        if self.sync_deletions and link:
+            project_id = (self.state.seen.get(dida_id)
+                          or self.config.DIDA_PROJECT_ID)
+            exists = self.dida_api.task_exists(project_id, dida_id)
+            if exists is False:
+                self._handle_dida_deletion(todo, dida_id, link)
+                return
+            if exists is None:
+                self._warn(title, "无法确认 DIDA 任务是否已删除（查询失败），保持原状")
+                return
 
         if self.state.has_seen(dida_id):
             self._info(
