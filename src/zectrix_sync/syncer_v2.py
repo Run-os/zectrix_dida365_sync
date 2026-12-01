@@ -28,24 +28,43 @@ logger = logging.getLogger(__name__)
 _FILTER_LIMIT = 200
 # 时间窗口用固定 +08:00，与 mapper 的时区假设一致
 _LOCAL_TZ = timezone(timedelta(hours=8))
+_TS_FORMAT = "%Y-%m-%dT%H:%M:%S%z"
 
 
-def _month_window(months_ago, now=None):
-    """返回第 N 个月（0=本月）的起止时间串，形如 2026-06-01T00:00:00+0800"""
+def _fmt_ts(value):
+    return value.strftime(_TS_FORMAT)
+
+
+def compute_window(back_days, forward_days, now=None):
+    """计算同步时间窗，返回 (start, end)；两个方向都为 0 时返回 None（不限）
+
+    默认 back=366 / forward=365：2026-12-01 这天得到
+    2025-11-30 00:00:00 ~ 2027-12-01 23:59:59（+08:00）。
+    """
+    back_days = int(back_days or 0)
+    forward_days = int(forward_days or 0)
+    if back_days <= 0 and forward_days <= 0:
+        return None
+
     now = now or datetime.now(_LOCAL_TZ)
-    total = now.year * 12 + (now.month - 1) - months_ago
-    year, month_index = divmod(total, 12)
-    month = month_index + 1
+    start = (now - timedelta(days=back_days)).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    end = (now + timedelta(days=forward_days)).replace(
+        hour=23, minute=59, second=59, microsecond=0)
+    return start, end
 
-    start = datetime(year, month, 1, tzinfo=_LOCAL_TZ)
-    if month == 12:
-        next_first = datetime(year + 1, 1, 1, tzinfo=_LOCAL_TZ)
-    else:
-        next_first = datetime(year, month + 1, 1, tzinfo=_LOCAL_TZ)
-    end = next_first - timedelta(seconds=1)
 
-    fmt = "%Y-%m-%dT%H:%M:%S%z"
-    return start.strftime(fmt), end.strftime(fmt)
+def month_slices(start, end):
+    """把 [start, end] 按自然月切开，首尾两段可能不完整"""
+    pieces = []
+    cursor = start
+    while cursor <= end:
+        next_month = datetime(cursor.year + (cursor.month == 12),
+                              cursor.month % 12 + 1, 1, tzinfo=_LOCAL_TZ)
+        piece_end = min(next_month - timedelta(seconds=1), end)
+        pieces.append((cursor, piece_end))
+        cursor = piece_end + timedelta(seconds=1)
+    return pieces
 
 
 def build_description(content, dida_id):
@@ -67,6 +86,10 @@ class SyncV2:
         self.prefer = str(getattr(config, "conflict_prefer", "dida") or "dida")
         self.sync_deletions = bool(getattr(config, "sync_deletions", False))
         self._orphan_completed = 0
+        # 同步时间窗，整轮固定不变（跨零点运行时也不会中途换窗口）
+        self.bounds = compute_window(
+            getattr(config, "sync_window_back_days", 0),
+            getattr(config, "sync_window_forward_days", 0))
 
     # ------------------------------------------------------------------
     # 日志
@@ -163,55 +186,132 @@ class SyncV2:
     # 拉取
     # ------------------------------------------------------------------
     def _fetch_dida(self, status):
-        project_ids = getattr(self.config, "dida_project_ids", []) or []
-        if not project_ids:
-            tasks = self.dida_api.get_tasks(status=status)
-            if tasks is None:
-                return None
-        else:
-            merged = {}
-            for project_id in project_ids:
-                part = self.dida_api.get_tasks(
-                    status=status, project_ids=[project_id])
-                if part is None:
-                    return None
-                for task in part:
-                    dida_id = task.get("id")
-                    if dida_id:
-                        merged[dida_id] = task
-            tasks = list(merged.values())
+        """按状态拉取任务，时间条件下发到查询里
 
-        if status == 2:
-            return self._extend_completed(tasks)
-        return tasks
+        窗口开启时：
+        1. 窗口查询：把 startDate/endDate 直接交给 filter，只取窗口内任务；
+           单次最多 200 条，触顶时按月分段补拉；
+        2. 无日期补查：实测日期窗口会排除没有 dueDate 的任务，这类任务必须
+           补回来，否则新建的无日期待办永远到不了另一端。
 
-    def _extend_completed(self, tasks):
-        """已完成列表触到 200 条上限时，按月份窗口补拉
-
-        只取「本可拿到却因上限被挤掉」的那部分。窗口按 dueDate 过滤，
-        所以没有日期的已完成任务补不回来（全局那次已经包含了它们）。
+        窗口关闭（两个方向都为 0）时退回「一次全量查询」的旧行为。
         """
-        months = int(getattr(self.config, "completed_window_months", 0) or 0)
-        if months <= 0 or len(tasks) < _FILTER_LIMIT:
+        if self.bounds is None:
+            tasks, _ = self._query(status)
             return tasks
 
+        start, end = self.bounds
+        tasks, capped = self._query(status, _fmt_ts(start), _fmt_ts(end))
+        if tasks is None:
+            return None
+
+        tasks = self._fill_slices(status, tasks, capped)
+        if tasks is None:
+            return None
+
+        undated = self._fetch_undated(status)
+        if undated is None:
+            return None
+
+        merged = {t.get("id"): t for t in tasks if t.get("id")}
+        for task in undated:
+            merged[task["id"]] = task
+        return list(merged.values())
+
+    def _query(self, status, start_date=None, end_date=None):
+        """发一次 filter 查询；配置了清单时按清单逐个查询后合并
+
+        Returns:
+            (tasks, capped)：tasks 为 None 表示查询失败；
+            capped 表示是否有单次响应触到 200 条上限（结果可能不完整）
+        """
+        project_ids = getattr(self.config, "dida_project_ids", []) or []
+        # 只有真的带窗口时才传日期参数，避免给旧调用方塞一堆 None
+        kwargs = {"status": status}
+        if start_date and end_date:
+            kwargs["start_date"] = start_date
+            kwargs["end_date"] = end_date
+
+        if not project_ids:
+            part = self.dida_api.get_tasks(**kwargs)
+            if part is None:
+                return None, False
+            return part, len(part) >= _FILTER_LIMIT
+
+        merged = {}
+        capped = False
+        for project_id in project_ids:
+            part = self.dida_api.get_tasks(project_ids=[project_id], **kwargs)
+            if part is None:
+                return None, False
+            if len(part) >= _FILTER_LIMIT:
+                capped = True
+            for task in part:
+                dida_id = task.get("id")
+                if dida_id:
+                    merged[dida_id] = task
+        return list(merged.values()), capped
+
+    def _fill_slices(self, status, tasks, capped):
+        """窗口查询触顶 200 条时，按月分段补拉，把窗口内的任务补全"""
+        if not capped:
+            return tasks
+
+        limit = int(getattr(self.config, "sync_window_max_queries", 30) or 30)
+        pieces = month_slices(*self.bounds)[:limit]
         merged = {t.get("id"): t for t in tasks if t.get("id")}
         before = len(merged)
-        for offset in range(months):
-            start, end = _month_window(offset)
-            part = self.dida_api.get_tasks(
-                status=2, start_date=start, end_date=end)
+        still_capped = False
+
+        for piece_start, piece_end in pieces:
+            part, piece_capped = self._query(
+                status, _fmt_ts(piece_start), _fmt_ts(piece_end))
             if part is None:
                 return None
+            if piece_capped:
+                still_capped = True
             for task in part:
                 if task.get("id"):
                     merged[task["id"]] = task
 
-        if len(merged) > before:
-            logger.info(
-                f"   已完成任务触顶 {_FILTER_LIMIT} 条，"
-                f"按 {months} 个月窗口补拉：{before} → {len(merged)} 条")
+        logger.info(
+            f"   触顶 {_FILTER_LIMIT} 条，按 {len(pieces)} 个自然月分段补拉："
+            f"{before} → {len(merged)} 条")
+        if still_capped:
+            logger.warning(
+                f"   仍有单月触顶 {_FILTER_LIMIT} 条，该月可能有任务未取到")
         return list(merged.values())
+
+    def _fetch_undated(self, status):
+        """补查没有 dueDate 的任务（日期窗口会把它们排除掉）"""
+        tasks, capped = self._query(status)
+        if tasks is None:
+            return None
+        undated = [t for t in tasks if not t.get("dueDate")]
+        if capped:
+            logger.info(
+                f"   无日期补查触顶 {_FILTER_LIMIT} 条，无日期任务可能取不全")
+        return undated
+
+    def _todo_in_window(self, todo):
+        """设备侧待办是否落在同步时间窗内
+
+        没有 dueDate 的待办无法判断日期，一律视为在窗内：宁可多同步，
+        也不能因为「没日期」就把它静默丢掉。
+        """
+        if self.bounds is None:
+            return True
+
+        due_date = todo.get("dueDate")
+        if not due_date:
+            return True
+        try:
+            day = datetime.strptime(str(due_date)[:10], "%Y-%m-%d")
+        except ValueError:
+            return True
+
+        start, end = self.bounds
+        return start.date() <= day.date() <= end.date()
 
     @staticmethod
     def _is_syncable(task):
@@ -307,10 +407,18 @@ class SyncV2:
             if todo.get("completed"):
                 # 完成态的孤儿没有可联动的东西，静默跳过
                 continue
+            if not self._todo_in_window(todo):
+                # 待办本身就在同步时间窗之外，属于「不管」的范围，
+                # 不能算成待确认，否则每轮都会刷警告
+                self.stats.out_of_window += 1
+                continue
             self._handle_missing_dida(todo, dida_id)
 
         for todo in unmarked_todos:
             if not self.config.sync_completed and todo.get("completed"):
+                continue
+            if not self._todo_in_window(todo):
+                self.stats.out_of_window += 1
                 continue
             self._create_dida_task(todo)
 

@@ -54,7 +54,20 @@ class SyncManager:
         completed = ("同步" if getattr(self.config, "sync_completed", False)
                      else "不同步")
         mode = "DRY-RUN（只读）" if getattr(self.config, "dry_run", False) else "真写"
-        return f"范围：{scope} · 已完成任务：{completed} · 模式：{mode}"
+        return (f"范围：{scope} · 时间窗：{self._describe_window()}"
+                f" · 已完成任务：{completed} · 模式：{mode}")
+
+    def _describe_window(self):
+        """把时间窗说成「2025-11-30 ~ 2027-12-01」，未设置则说明不限"""
+        from .syncer_v2 import compute_window
+
+        bounds = compute_window(
+            getattr(self.config, "sync_window_back_days", 0),
+            getattr(self.config, "sync_window_forward_days", 0))
+        if bounds is None:
+            return "不限"
+        start, end = bounds
+        return f"{start:%Y-%m-%d} ~ {end:%Y-%m-%d}"
 
     def _log_aborted(self, reason, started):
         logger.error(f"⛔ 本轮已中止，未推进同步屏障：{reason}")

@@ -8,6 +8,7 @@ from src.zectrix_sync.dida_api import DidaAPI
 from src.zectrix_sync.zectrix_api import ZectrixAPI
 from src.zectrix_sync.mapper import Mapper
 from src.zectrix_sync.sync import SyncManager
+from src.zectrix_sync.syncer_v2 import SyncV2
 from src.zectrix_sync.logger import setup_logger
 
 # 配置日志
@@ -1069,7 +1070,8 @@ def _make_v2_fakes(dida_tasks, zectrix_todos):
             # auto / true / false / unknown —— 控制 task_exists 的返回
             self.exists_answer = "auto"
 
-        def get_tasks(self, status=0, project_ids=None):
+        def get_tasks(self, status=0, project_ids=None,
+                      start_date=None, end_date=None):
             return [t for t in self.tasks if t.get("status", 0) == status]
 
         def update_task(self, task_id, task_data):
@@ -1143,6 +1145,10 @@ class V2Config:
     conflict_prefer = "dida"
     map_repeat_to_zectrix = False
     auto_complete_missing = False
+    # 测试默认不启用时间窗，行为与「全量拉取」一致；窗口另有专门用例
+    sync_window_back_days = 0
+    sync_window_forward_days = 0
+    sync_window_max_queries = 30
     sync_deletions = False
 
 
@@ -1576,53 +1582,173 @@ def test_deletion_dida_to_zectrix_requires_confirmation():
         _restore_state_file(original, tmp_path)
 
 
-def test_completed_window_extension():
-    """已完成列表触顶 200 条时，按月份窗口补拉，且窗口边界正确"""
+def test_window_bounds_and_slices():
+    """默认配置下窗口是「往前 366 天 ~ 往后 365 天」，按月切分边界正确"""
     from datetime import datetime, timedelta, timezone
-    from src.zectrix_sync.syncer_v2 import SyncV2, _month_window
+    from src.zectrix_sync.syncer_v2 import compute_window, month_slices
 
     tz = timezone(timedelta(hours=8))
-    start, end = _month_window(0, datetime(2026, 12, 15, tzinfo=tz))
-    assert start == "2026-12-01T00:00:00+0800", start
-    assert end == "2026-12-31T23:59:59+0800", end
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=tz)
+    start, end = compute_window(366, 365, now=now)
+    assert start.strftime("%Y-%m-%d %H:%M:%S") == "2025-11-30 00:00:00", start
+    assert end.strftime("%Y-%m-%d %H:%M:%S") == "2027-12-01 23:59:59", end
 
-    # 跨年回溯：12 月往前 11 个月是当年 1 月
-    start, end = _month_window(11, datetime(2026, 12, 15, tzinfo=tz))
-    assert start == "2026-01-01T00:00:00+0800", start
-    assert end == "2026-01-31T23:59:59+0800", end
+    # 两个方向都关掉 → 不限窗口
+    assert compute_window(0, 0, now=now) is None
 
-    class WindowConfig(V2Config):
-        completed_window_months = 2
+    pieces = month_slices(start, end)
+    assert pieces[0][0].strftime("%Y-%m-%d") == "2025-11-30", pieces[0]
+    assert pieces[0][1].strftime("%Y-%m-%d %H:%M:%S") == "2025-11-30 23:59:59"
+    assert pieces[-1][1].strftime("%Y-%m-%d %H:%M:%S") == "2027-12-01 23:59:59"
+    assert pieces[-1][0].strftime("%Y-%m-%d") == "2027-12-01"
+    # 相邻分段首尾相接，不重叠也不留空隙
+    for left, right in zip(pieces, pieces[1:]):
+        assert right[0] == left[1] + timedelta(seconds=1), (left, right)
+    return True
 
-    window_calls = []
+
+def test_window_pushed_to_query_and_undated_kept():
+    """窗口条件下发给 filter；无日期任务靠一次无窗口查询补回来"""
+    from datetime import datetime, timedelta, timezone
+
+    tz = timezone(timedelta(hours=8))
+    calls = []
 
     class FakeDida:
         def get_tasks(self, status=0, project_ids=None,
                       start_date=None, end_date=None):
+            calls.append((status, start_date, end_date))
             if start_date:
-                window_calls.append((start_date, end_date))
-                return [{"id": "extra_1", "title": "窗口补拉", "status": 2}]
-            return [{"id": f"d{i}", "title": f"t{i}", "status": 2}
-                    for i in range(200)]
+                # 日期窗口只会返回「有 dueDate 且在范围内」的任务
+                return [{"id": "in_1", "projectId": "p", "title": "窗口内",
+                         "status": status, "kind": "TEXT", "priority": 0}]
+            return [
+                {"id": "in_1", "projectId": "p", "title": "窗口内",
+                 "status": status, "kind": "TEXT", "priority": 0},
+                {"id": "undated_1", "projectId": "p", "title": "无日期任务",
+                 "status": status, "kind": "TEXT", "priority": 0},
+            ]
+
+    class WindowConfig(V2Config):
+        sync_window_back_days = 366
+        sync_window_forward_days = 365
 
     service = SyncV2(FakeDida(), None, WindowConfig(), None)
-    tasks = service._fetch_dida(2)
-    assert len(tasks) == 201, f"应合并窗口补拉结果: {len(tasks)}"
-    assert len(window_calls) == 2, f"应按月发 2 次窗口请求: {window_calls}"
+    service.bounds = (datetime(2025, 11, 30, tzinfo=tz),
+                      datetime(2027, 12, 1, 23, 59, 59, tzinfo=tz))
 
-    # 未触顶时不发窗口请求
-    window_calls.clear()
+    tasks = service._fetch_dida(0)
+    ids = {t.get("id") for t in tasks}
+    assert ids == {"in_1", "undated_1"}, f"无日期任务被窗口漏掉了: {ids}"
 
-    class SmallFakeDida(FakeDida):
+    assert len(calls) == 2, f"应只发窗口查询 + 无日期补查两次: {calls}"
+    assert calls[0][1:] == ("2025-11-30T00:00:00+0800",
+                            "2027-12-01T23:59:59+0800"), calls[0]
+    assert calls[1][1] is None, f"无日期补查不应带窗口条件: {calls[1]}"
+
+    # 关掉窗口时退回一次全量查询
+    calls.clear()
+
+    class NoWindowConfig(V2Config):
+        sync_window_back_days = 0
+        sync_window_forward_days = 0
+
+    service = SyncV2(FakeDida(), None, NoWindowConfig(), None)
+    service._fetch_dida(0)
+    assert len(calls) == 1 and calls[0][1] is None, calls
+    return True
+
+
+def test_out_of_window_todo_not_pushed():
+    """设备侧超出时间窗的待办不再推到滴答，且不计入待确认"""
+    original, tmp_path = _use_temp_state_file()
+    try:
+        from datetime import datetime, timedelta, timezone
+
+        tz = timezone(timedelta(hours=8))
+
+        class WindowConfig(V2Config):
+            sync_window_back_days = 366
+            sync_window_forward_days = 365
+
+        dida_api, zectrix_api = _make_v2_fakes([], [
+            {"id": 1, "title": "两年前的老任务", "description": "",
+             "completed": False, "priority": 0, "dueDate": "2020-01-01"},
+            {"id": 2, "title": "近期任务", "description": "",
+             "completed": False, "priority": 0, "dueDate": "2026-06-01"},
+        ])
+        zectrix_api.created.clear()
+
+        from src.zectrix_sync.state import SyncState
+
+        service = SyncV2(dida_api, zectrix_api, WindowConfig(),
+                         SyncState(tmp_path))
+        service.bounds = (datetime(2025, 11, 30, tzinfo=tz),
+                          datetime(2027, 12, 1, 23, 59, 59, tzinfo=tz))
+        stats = service.run()
+
+        titles = [p.get("title") for p in dida_api.created]
+        assert titles == ["近期任务"], f"窗口外任务被推到了滴答: {titles}"
+        assert stats.out_of_window == 1, f"窗口外计数错误: {stats.out_of_window}"
+        assert stats.orphan == 0, "窗口外不该算成待确认"
+        return True
+    finally:
+        _restore_state_file(original, tmp_path)
+
+
+def test_window_segments_when_query_capped():
+    """窗口查询触顶 200 条时按月分段补拉，未触顶则不多发请求"""
+    from datetime import datetime, timedelta, timezone
+    from src.zectrix_sync.syncer_v2 import month_slices
+
+    tz = timezone(timedelta(hours=8))
+    start = datetime(2025, 11, 30, tzinfo=tz)
+    end = datetime(2027, 12, 1, 23, 59, 59, tzinfo=tz)
+    pieces = month_slices(start, end)
+    calls = []
+
+    class CappedFake:
         def get_tasks(self, status=0, project_ids=None,
                       start_date=None, end_date=None):
-            if start_date:
-                window_calls.append(start_date)
-            return [{"id": "only", "title": "只有一条", "status": 2}]
+            calls.append(start_date)
+            if start_date is None:
+                return [{"id": "undated_1", "title": "无日期", "status": status}]
+            s = datetime.strptime(start_date, "%Y-%m-%dT%H:%M:%S%z")
+            e = datetime.strptime(end_date, "%Y-%m-%dT%H:%M:%S%z")
+            if (e - s).days > 40:
+                # 整窗查询模拟触顶
+                return [{"id": f"full{i}", "title": "满",
+                         "status": status} for i in range(200)]
+            return [{"id": "m" + s.strftime("%Y%m"), "title": "月",
+                     "status": status}]
 
-    service = SyncV2(SmallFakeDida(), None, WindowConfig(), None)
-    assert len(service._fetch_dida(2)) == 1
-    assert window_calls == [], "未触顶时不该发窗口请求"
+    class WindowConfig(V2Config):
+        sync_window_back_days = 366
+        sync_window_forward_days = 365
+        sync_window_max_queries = 40
+
+    service = SyncV2(CappedFake(), None, WindowConfig(), None)
+    service.bounds = (start, end)
+    tasks = service._fetch_dida(0)
+
+    assert len(calls) == 1 + len(pieces) + 1,         f"触顶后应按月补拉再补无日期，实际请求数 {len(calls)}"
+    assert len(tasks) == 200 + len(pieces) + 1,         f"分段结果未合并: {len(tasks)}"
+
+    # 未触顶时不发分段请求
+    calls.clear()
+
+    class SmallFake:
+        def get_tasks(self, status=0, project_ids=None,
+                      start_date=None, end_date=None):
+            calls.append(start_date)
+            if start_date is None:
+                return []
+            return [{"id": "only", "title": "只有一条", "status": status}]
+
+    service = SyncV2(SmallFake(), None, WindowConfig(), None)
+    service.bounds = (start, end)
+    assert len(service._fetch_dida(0)) == 1
+    assert len(calls) == 2, f"未触顶不该分段: {calls}"
     return True
 
 
@@ -1702,9 +1828,13 @@ def main():
     deletion_d2z_test = test_deletion_dida_to_zectrix_requires_confirmation()
 
     # 已完成列表触顶时按月份窗口补拉
-    window_test = test_completed_window_extension()
+    # 同步时间窗：条件下发到查询、无日期补查、窗口外跳过、触顶分段
+    window_bounds_test = test_window_bounds_and_slices()
+    window_query_test = test_window_pushed_to_query_and_undated_kept()
+    window_skip_test = test_out_of_window_todo_not_pushed()
+    window_segment_test = test_window_segments_when_query_capped()
 
-    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test and all_day_test and timed_task_test and repeat_rule_test and merge_test and v2_pull_test and v2_dry_run_test and v2_conflict_test and v2_bootstrap_test and v2_due_baseline_test and no_dup_test and corrupt_state_test and conflict_note_test and deletion_off_test and deletion_z2d_test and deletion_keep_test and deletion_d2z_test and window_test:
+    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test and all_day_test and timed_task_test and repeat_rule_test and merge_test and v2_pull_test and v2_dry_run_test and v2_conflict_test and v2_bootstrap_test and v2_due_baseline_test and no_dup_test and corrupt_state_test and conflict_note_test and deletion_off_test and deletion_z2d_test and deletion_keep_test and deletion_d2z_test and window_bounds_test and window_query_test and window_skip_test and window_segment_test:
         logger.info("所有测试通过！")
     else:
         logger.error("测试失败！")

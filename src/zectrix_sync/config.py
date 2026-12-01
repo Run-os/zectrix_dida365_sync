@@ -11,6 +11,14 @@ def _split_csv(value):
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+def _int_env(name, default):
+    """读取整数型环境变量，非法值退回默认值"""
+    try:
+        return int(os.getenv(name, str(default)) or default)
+    except ValueError:
+        return default
+
+
 class Config:
     def __init__(self):
         # 加载环境变量
@@ -71,13 +79,15 @@ class Config:
         self.sync_deletions = os.getenv(
             "SYNC_DELETIONS", "false").lower() == "true"
 
-        # 已完成任务触到 filter 的 200 条上限时，按月份窗口补拉最近 N 个月。
-        # 0=关闭。注意窗口按 dueDate 过滤，没有日期的已完成任务补不回来。
-        try:
-            self.completed_window_months = int(
-                os.getenv("DIDA_COMPLETED_MONTHS", "0") or 0)
-        except ValueError:
-            self.completed_window_months = 0
+        # 同步时间窗：只同步 dueDate 落在 [今天-back天, 今天+forward天] 的任务。
+        # 条件是查询时下发给 filter 的 startDate/endDate，不是拉全量回来再筛。
+        # 两者都为 0 表示不限（旧行为）。
+        # 注意：实测日期窗口会排除「没有 dueDate」的任务，所以无日期任务要
+        # 额外用一次无窗口查询补回来（见 syncer_v2._fetch_undated）。
+        self.sync_window_back_days = _int_env("SYNC_WINDOW_BACK_DAYS", 366)
+        self.sync_window_forward_days = _int_env("SYNC_WINDOW_FORWARD_DAYS", 365)
+        # 窗口内单次查询最多 200 条；触顶时按月分段补拉，这里限制最多分几段
+        self.sync_window_max_queries = _int_env("SYNC_WINDOW_MAX_QUERIES", 30)
 
         # 同步引擎：v1 已移除，现在固定为 v2 基线三路合并。
         # 保留 SYNC_ENGINE 的读取只为提示老配置失效，不影响行为。
