@@ -71,6 +71,14 @@ class Config:
         self.sync_deletions = os.getenv(
             "SYNC_DELETIONS", "false").lower() == "true"
 
+        # 已完成任务触到 filter 的 200 条上限时，按月份窗口补拉最近 N 个月。
+        # 0=关闭。注意窗口按 dueDate 过滤，没有日期的已完成任务补不回来。
+        try:
+            self.completed_window_months = int(
+                os.getenv("DIDA_COMPLETED_MONTHS", "0") or 0)
+        except ValueError:
+            self.completed_window_months = 0
+
         # 同步引擎：v1 已移除，现在固定为 v2 基线三路合并。
         # 保留 SYNC_ENGINE 的读取只为提示老配置失效，不影响行为。
         legacy_engine = str(os.getenv("SYNC_ENGINE", "")).strip().lower()

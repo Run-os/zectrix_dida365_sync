@@ -1576,6 +1576,56 @@ def test_deletion_dida_to_zectrix_requires_confirmation():
         _restore_state_file(original, tmp_path)
 
 
+def test_completed_window_extension():
+    """已完成列表触顶 200 条时，按月份窗口补拉，且窗口边界正确"""
+    from datetime import datetime, timedelta, timezone
+    from src.zectrix_sync.syncer_v2 import SyncV2, _month_window
+
+    tz = timezone(timedelta(hours=8))
+    start, end = _month_window(0, datetime(2026, 12, 15, tzinfo=tz))
+    assert start == "2026-12-01T00:00:00+0800", start
+    assert end == "2026-12-31T23:59:59+0800", end
+
+    # 跨年回溯：12 月往前 11 个月是当年 1 月
+    start, end = _month_window(11, datetime(2026, 12, 15, tzinfo=tz))
+    assert start == "2026-01-01T00:00:00+0800", start
+    assert end == "2026-01-31T23:59:59+0800", end
+
+    class WindowConfig(V2Config):
+        completed_window_months = 2
+
+    window_calls = []
+
+    class FakeDida:
+        def get_tasks(self, status=0, project_ids=None,
+                      start_date=None, end_date=None):
+            if start_date:
+                window_calls.append((start_date, end_date))
+                return [{"id": "extra_1", "title": "窗口补拉", "status": 2}]
+            return [{"id": f"d{i}", "title": f"t{i}", "status": 2}
+                    for i in range(200)]
+
+    service = SyncV2(FakeDida(), None, WindowConfig(), None)
+    tasks = service._fetch_dida(2)
+    assert len(tasks) == 201, f"应合并窗口补拉结果: {len(tasks)}"
+    assert len(window_calls) == 2, f"应按月发 2 次窗口请求: {window_calls}"
+
+    # 未触顶时不发窗口请求
+    window_calls.clear()
+
+    class SmallFakeDida(FakeDida):
+        def get_tasks(self, status=0, project_ids=None,
+                      start_date=None, end_date=None):
+            if start_date:
+                window_calls.append(start_date)
+            return [{"id": "only", "title": "只有一条", "status": 2}]
+
+    service = SyncV2(SmallFakeDida(), None, WindowConfig(), None)
+    assert len(service._fetch_dida(2)) == 1
+    assert window_calls == [], "未触顶时不该发窗口请求"
+    return True
+
+
 def main():
     """运行所有测试"""
     logger.info("开始测试...")
@@ -1651,7 +1701,10 @@ def main():
     deletion_keep_test = test_deletion_keeps_changed_side()
     deletion_d2z_test = test_deletion_dida_to_zectrix_requires_confirmation()
 
-    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test and all_day_test and timed_task_test and repeat_rule_test and merge_test and v2_pull_test and v2_dry_run_test and v2_conflict_test and v2_bootstrap_test and v2_due_baseline_test and no_dup_test and corrupt_state_test and conflict_note_test and deletion_off_test and deletion_z2d_test and deletion_keep_test and deletion_d2z_test:
+    # 已完成列表触顶时按月份窗口补拉
+    window_test = test_completed_window_extension()
+
+    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test and all_day_test and timed_task_test and repeat_rule_test and merge_test and v2_pull_test and v2_dry_run_test and v2_conflict_test and v2_bootstrap_test and v2_due_baseline_test and no_dup_test and corrupt_state_test and conflict_note_test and deletion_off_test and deletion_z2d_test and deletion_keep_test and deletion_d2z_test and window_test:
         logger.info("所有测试通过！")
     else:
         logger.error("测试失败！")

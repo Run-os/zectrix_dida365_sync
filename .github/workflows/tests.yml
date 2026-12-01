@@ -1,0 +1,28 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 安装依赖
+        run: pip install -r config/requirements.txt
+
+      # 测试全部使用假 API，不访问网络；这里只需提供 Config 校验用的占位值
+      - name: 运行单元测试
+        env:
+          API_KEY: ci-dummy-key
+          DEVICE_ID: "00:00:00:00:00:00"
+          DIDA_TOKEN: ci-dummy-token
+          DIDA_PROJECT_ID: project_ci
+        run: PYTHONPATH=. python tests/test.py

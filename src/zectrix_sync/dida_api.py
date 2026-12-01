@@ -47,18 +47,24 @@ class DidaAPI:
 
     @retry_on_error(max_retries=3, retry_interval=1, backoff_factor=2)
     @handle_api_error
-    def get_tasks(self, status=0, project_ids=None):
+    def get_tasks(self, status=0, project_ids=None,
+                  start_date=None, end_date=None):
         """按状态过滤任务
 
         Args:
             status: 0=未完成, 2=已完成
             project_ids: 传入则只读取这些清单（filter 接口的 projectIds 参数）；
                          为 None 时读取账号下全部清单。
+            start_date / end_date: 可选时间窗口（形如 2026-06-01T00:00:00+0800），
+                         实测按 dueDate 过滤。
                          注意：单个请求最多返回 200 条。
         """
         payload = {"status": [status]}
         if project_ids:
             payload["projectIds"] = list(project_ids)
+        if start_date and end_date:
+            payload["startDate"] = start_date
+            payload["endDate"] = end_date
         return self._request("POST", "/task/filter", json=payload)
 
     @handle_write_error

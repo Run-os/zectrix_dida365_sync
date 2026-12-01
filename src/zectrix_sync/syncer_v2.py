@@ -8,7 +8,7 @@
 """
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from .errors import AuthError, SyncAborted
 from .logfmt import format_task_log
@@ -23,6 +23,29 @@ from .merge import (
 from .stats import SyncStats
 
 logger = logging.getLogger(__name__)
+
+# DIDA filter 单次返回上限
+_FILTER_LIMIT = 200
+# 时间窗口用固定 +08:00，与 mapper 的时区假设一致
+_LOCAL_TZ = timezone(timedelta(hours=8))
+
+
+def _month_window(months_ago, now=None):
+    """返回第 N 个月（0=本月）的起止时间串，形如 2026-06-01T00:00:00+0800"""
+    now = now or datetime.now(_LOCAL_TZ)
+    total = now.year * 12 + (now.month - 1) - months_ago
+    year, month_index = divmod(total, 12)
+    month = month_index + 1
+
+    start = datetime(year, month, 1, tzinfo=_LOCAL_TZ)
+    if month == 12:
+        next_first = datetime(year + 1, 1, 1, tzinfo=_LOCAL_TZ)
+    else:
+        next_first = datetime(year, month + 1, 1, tzinfo=_LOCAL_TZ)
+    end = next_first - timedelta(seconds=1)
+
+    fmt = "%Y-%m-%dT%H:%M:%S%z"
+    return start.strftime(fmt), end.strftime(fmt)
 
 
 def build_description(content, dida_id):
@@ -142,18 +165,52 @@ class SyncV2:
     def _fetch_dida(self, status):
         project_ids = getattr(self.config, "dida_project_ids", []) or []
         if not project_ids:
-            return self.dida_api.get_tasks(status=status)
+            tasks = self.dida_api.get_tasks(status=status)
+            if tasks is None:
+                return None
+        else:
+            merged = {}
+            for project_id in project_ids:
+                part = self.dida_api.get_tasks(
+                    status=status, project_ids=[project_id])
+                if part is None:
+                    return None
+                for task in part:
+                    dida_id = task.get("id")
+                    if dida_id:
+                        merged[dida_id] = task
+            tasks = list(merged.values())
 
-        merged = {}
-        for project_id in project_ids:
+        if status == 2:
+            return self._extend_completed(tasks)
+        return tasks
+
+    def _extend_completed(self, tasks):
+        """已完成列表触到 200 条上限时，按月份窗口补拉
+
+        只取「本可拿到却因上限被挤掉」的那部分。窗口按 dueDate 过滤，
+        所以没有日期的已完成任务补不回来（全局那次已经包含了它们）。
+        """
+        months = int(getattr(self.config, "completed_window_months", 0) or 0)
+        if months <= 0 or len(tasks) < _FILTER_LIMIT:
+            return tasks
+
+        merged = {t.get("id"): t for t in tasks if t.get("id")}
+        before = len(merged)
+        for offset in range(months):
+            start, end = _month_window(offset)
             part = self.dida_api.get_tasks(
-                status=status, project_ids=[project_id])
+                status=2, start_date=start, end_date=end)
             if part is None:
                 return None
             for task in part:
-                dida_id = task.get("id")
-                if dida_id:
-                    merged[dida_id] = task
+                if task.get("id"):
+                    merged[task["id"]] = task
+
+        if len(merged) > before:
+            logger.info(
+                f"   已完成任务触顶 {_FILTER_LIMIT} 条，"
+                f"按 {months} 个月窗口补拉：{before} → {len(merged)} 条")
         return list(merged.values())
 
     @staticmethod

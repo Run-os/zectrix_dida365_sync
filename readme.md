@@ -63,6 +63,7 @@ pip install -r requirements.txt
 | MAX_AUTO_COMPLETE | 否 | 3                                | 单轮自动完成的上限，防止误标雪崩 |
 | MAP_REPEAT_TO_ZECTRIX | 否 | false                        | 是否把 DIDA 的重复规则映射成 Zectrix 的 repeatType |
 | SYNC_DELETIONS  | 否   | false                             | 是否传播删除（一端删除则删另一端；改动方胜） |
+| DIDA_COMPLETED_MONTHS | 否 | 0                            | 已完成列表触顶 200 条时，按月份窗口补拉最近 N 个月；0=关闭 |
 | DRY_RUN         | 否   | false                             | 只打印动作，不写远端、不落盘（预览用） |
 | CONFLICT_PREFER | 否   | dida                              | 两端同时改了同一字段时以哪端为准 |
 

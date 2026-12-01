@@ -1,3 +1,4 @@
-requests
-python-dotenv
-pytz
+# 直接依赖，锁到线上验证过的版本，避免重装时被动升级
+requests==2.34.2
+python-dotenv==1.2.4
+pytz==2026.6
