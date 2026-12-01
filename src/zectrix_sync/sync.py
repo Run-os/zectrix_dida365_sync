@@ -68,6 +68,14 @@ class SyncManager:
         """执行一次同步；返回 True 表示本轮完整成功"""
         from .syncer_v2 import SyncV2
 
+        if self.state.load_error:
+            # 坏文件已被改名留档；这里不再继续，避免拿空基线把设备侧内容按
+            # DIDA 覆盖一遍（下一轮状态文件已不存在，会正常重建基线）
+            logger.error("⛔ 同步状态文件已损坏，本轮中止，未做任何写入")
+            logger.error(f"   原因：{self.state.load_error}")
+            logger.error("   下一轮会重新建立基线；如需恢复请从备份文件还原")
+            return False
+
         service = SyncV2(self.dida_api, self.zectrix_api, self.config,
                          self.state)
         self.stats = service.stats

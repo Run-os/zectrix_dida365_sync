@@ -8,6 +8,7 @@
 """
 
 import logging
+from datetime import datetime
 
 from .errors import AuthError, SyncAborted
 from .logfmt import format_task_log
@@ -64,6 +65,39 @@ class SyncV2:
     @staticmethod
     def _done_text(completed):
         return "已完成" if completed else "未完成"
+
+    def _winning_value(self, field, dida, zectrix, to_zectrix, to_dida):
+        """取该字段合并后两端最终会采用的值"""
+        if field in to_zectrix:
+            return to_zectrix[field]
+        if field in to_dida:
+            return to_dida[field]
+        if dida.get(field) == zectrix.get(field):
+            return dida.get(field)
+        return (zectrix.get(field) if self.prefer == "zectrix"
+                else dida.get(field))
+
+    def _conflict_note(self, conflicts, dida, zectrix):
+        """把「哪个字段、选了谁、丢了什么」拼成一行可读的正文备注"""
+        stamp = datetime.now().strftime("%Y-%m-%d")
+        parts = []
+        for field in conflicts:
+            name = self._FIELD_NAMES.get(field, field)
+            if self.prefer == "zectrix":
+                kept, dropped = zectrix.get(field), dida.get(field)
+                kept_side, dropped_side = "Zectrix", "DIDA365"
+            else:
+                kept, dropped = dida.get(field), zectrix.get(field)
+                kept_side, dropped_side = "DIDA365", "Zectrix"
+            parts.append(
+                f"{name}采用{kept_side}「{self._show_value(kept)}」、"
+                f"丢弃{dropped_side}「{self._show_value(dropped)}」")
+        return f"〔同步冲突 {stamp}：{'；'.join(parts)}〕"
+
+    @staticmethod
+    def _append_note(content, note):
+        content = (content or "").rstrip()
+        return f"{content}\n{note}" if content else note
 
     @classmethod
     def _describe_conflicts(cls, fields, dida, zectrix):
@@ -309,6 +343,15 @@ class SyncV2:
             names = "、".join(self._FIELD_NAMES.get(f, f) for f in conflicts)
             self._warn(title, f"两端都改了{names}，已按 {self.prefer} 裁决")
             logger.info(f"   冲突明细：{self._describe_conflicts(conflicts, dida, zectrix)}")
+
+            # 落败值同时写进两端正文：日志只保留 10 份，光靠日志留痕不够，
+            # 用户事后还能在任务描述里看到当时被覆盖掉的是什么
+            note = self._conflict_note(conflicts, dida, zectrix)
+            winner = self._winning_value(
+                "content", dida, zectrix, to_zectrix, to_dida)
+            merged_content = self._append_note(winner, note)
+            to_zectrix["content"] = merged_content
+            to_dida["content"] = merged_content
 
         ok = True
 

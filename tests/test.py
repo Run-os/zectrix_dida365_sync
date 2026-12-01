@@ -1253,7 +1253,13 @@ def test_v2_conflict_prefers_dida():
 
         titles = [p.get("title") for _, p in zectrix_api.updated_payloads]
         assert "DIDA版" in titles, f"冲突未按 dida 裁决: {titles}"
-        assert dida_api.updated == [], "冲突时不该再回写 DIDA"
+
+        # DIDA 侧只会收到「冲突备注写进正文」，标题不应被 Zectrix 版覆盖
+        dida_titles = [p.get("title") for _, p in dida_api.updated]
+        assert "Zectrix版" not in dida_titles, f"冲突裁决方向反了: {dida_titles}"
+        assert any("同步冲突" in (p.get("content") or "")
+                   for _, p in dida_api.updated), "DIDA 正文应留下冲突备注"
+
         assert sync_manager.stats.conflicts == 1, \
             f"冲突计数错误: {sync_manager.stats.conflicts}"
         return True
@@ -1357,6 +1363,69 @@ def test_no_duplicate_when_marker_write_fails():
         _restore_state_file(original, tmp_path)
 
 
+def test_corrupt_state_aborts_and_keeps_backup():
+    """状态文件损坏时：备份留档、本轮中止，不拿空基线覆盖设备侧"""
+    original, tmp_path = _use_temp_state_file()
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write("{ 这不是合法 JSON")
+
+        dida_api, zectrix_api = _make_v2_fakes([], [])
+        sync_manager = SyncManager(dida_api, zectrix_api, V2Config())
+
+        assert sync_manager.state.load_error, "应记录状态文件读取错误"
+        assert sync_manager.sync() is False, "损坏时应中止本轮，不能继续写"
+        assert zectrix_api.updated_payloads == [] and dida_api.updated == [], \
+            "中止后不应有任何写入"
+
+        directory = os.path.dirname(tmp_path)
+        prefix = os.path.basename(tmp_path) + ".corrupt-"
+        backups = [n for n in os.listdir(directory) if n.startswith(prefix)]
+        assert backups, "坏文件应被改名备份，便于事后取证"
+        for name in backups:
+            os.unlink(os.path.join(directory, name))
+        return True
+    finally:
+        _restore_state_file(original, tmp_path)
+
+
+def test_conflict_keeps_loser_in_content():
+    """冲突裁决后，落败值要写进两端正文，不能只留在会被清理的日志里"""
+    original, tmp_path = _use_temp_state_file()
+    try:
+        _write_state(tmp_path, {
+            "version": 3,
+            "seen_dida_ids": {"d1": "project_1"},
+            "links": {"d1": {"zectrix_id": "z1", "baseline": {
+                "title": "旧标题", "content": "", "due": None,
+                "priority": 0, "completed": False}}},
+        })
+
+        dida_api, zectrix_api = _make_v2_fakes(
+            [{"id": "d1", "projectId": "project_1", "title": "DIDA版",
+              "content": "", "status": 0, "priority": 0, "kind": "TEXT"}],
+            [{"id": "z1", "title": "Zectrix版", "description": "[DIDA365:d1]",
+              "completed": False, "priority": 0,
+              "dueDate": None, "dueTime": None}],
+        )
+
+        sync_manager = SyncManager(dida_api, zectrix_api, V2Config())
+        assert sync_manager.sync() is True
+        assert sync_manager.stats.conflicts == 1
+
+        zectrix_desc = "".join(
+            p.get("description") or "" for _, p in zectrix_api.updated_payloads)
+        dida_content = "".join(
+            p.get("content") or "" for _, p in dida_api.updated)
+
+        assert "同步冲突" in zectrix_desc, f"Zectrix 正文没留下冲突备注: {zectrix_desc}"
+        assert "Zectrix版" in zectrix_desc, "落败的 Zectrix 标题没被记录"
+        assert "同步冲突" in dida_content, f"DIDA 正文没留下冲突备注: {dida_content}"
+        return True
+    finally:
+        _restore_state_file(original, tmp_path)
+
+
 def main():
     """运行所有测试"""
     logger.info("开始测试...")
@@ -1420,7 +1489,13 @@ def main():
     # 回写标记失败时不能重复创建任务
     no_dup_test = test_no_duplicate_when_marker_write_fails()
 
-    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test and all_day_test and timed_task_test and repeat_rule_test and merge_test and v2_pull_test and v2_dry_run_test and v2_conflict_test and v2_bootstrap_test and v2_due_baseline_test and no_dup_test:
+    # 状态文件损坏时中止并备份
+    corrupt_state_test = test_corrupt_state_aborts_and_keeps_backup()
+
+    # 冲突落败值要落进正文
+    conflict_note_test = test_conflict_keeps_loser_in_content()
+
+    if mapper_test and link_backfill_test and reverse_sync_test and fingerprint_skip_test and unfinished_filter_test and dida_complete_linkage_test and repeating_delete_test and note_kind_filter_test and task_log_alignment_test and complete_linkage_log_title_test and orphan_task_test and orphan_autocomplete_test and all_day_test and timed_task_test and repeat_rule_test and merge_test and v2_pull_test and v2_dry_run_test and v2_conflict_test and v2_bootstrap_test and v2_due_baseline_test and no_dup_test and corrupt_state_test and conflict_note_test:
         logger.info("所有测试通过！")
     else:
         logger.error("测试失败！")

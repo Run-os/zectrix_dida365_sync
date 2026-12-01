@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import shutil
 from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
@@ -18,10 +19,14 @@ class SyncState:
 
     links 保存「DIDA 任务 <-> Zectrix 待办」的对应关系与基线快照，
     是三路合并的判断依据。旧版（只有时间戳）文件可直接读取。
+
+    读取失败时会把坏文件改名成 `<path>.corrupt-<时间戳>` 并记在 load_error 上，
+    由调用方决定是否继续 —— 静默按空状态跑会以 DIDA 为准覆盖设备侧内容。
     """
 
     def __init__(self, path):
         self.path = path
+        self.load_error = None
         data = self._load()
         self.seen = dict(data.get("seen_dida_ids") or {})
         self.links = dict(data.get("links") or {})
@@ -29,15 +34,31 @@ class SyncState:
             "last_sync_completion_time")
 
     def _load(self):
+        if not os.path.exists(self.path):
+            return {}
         try:
-            if not os.path.exists(self.path):
-                return {}
             with open(self.path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            return data if isinstance(data, dict) else {}
         except Exception as e:
-            logger.warning(f"读取同步状态失败，按初始状态处理: {str(e)}")
+            self.load_error = self._quarantine(e)
             return {}
+        if not isinstance(data, dict):
+            self.load_error = self._quarantine(
+                ValueError(f"顶层不是对象，而是 {type(data).__name__}"))
+            return {}
+        return data
+
+    def _quarantine(self, error):
+        """把坏文件改名留存，返回给日志用的描述"""
+        stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        backup = f"{self.path}.corrupt-{stamp}"
+        try:
+            shutil.move(self.path, backup)
+            message = f"{error}（已备份到 {os.path.basename(backup)}）"
+        except OSError as move_error:
+            message = f"{error}（备份失败：{move_error}）"
+        logger.error(f"同步状态文件无法解析：{message}")
+        return message
 
     # ------------------------------------------------------------------
     # 已见过的 DIDA 任务
